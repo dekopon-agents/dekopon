@@ -296,7 +296,7 @@ pub(super) async fn keep_reply(
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         let said = match deferred.opening.take() {
-            Some(turn) => Said::Turn(turn),
+            Some(turn) => Said::Turn(turn, deferred.spools.jobs()),
             None => Said::Posts {
                 memories: deferred.memories.as_deref(),
             },
@@ -348,7 +348,7 @@ pub(super) fn capture_cap(route: &BoundRoute) -> usize {
 }
 
 enum Said<'a> {
-    Turn(CapturedTurn),
+    Turn(CapturedTurn, Vec<dekopon_core::spool::Receipt>),
     Posts { memories: Option<&'a str> },
 }
 
@@ -386,12 +386,15 @@ async fn record_message(
     let stem = key
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
-    let mut captured = match said {
-        Said::Turn(turn) => turn,
-        Said::Posts { memories } => CapturedTurn {
-            model: route_model_key(&route.model),
-            original: posts.around((&source.message_id, text), memories, previews, cap),
-        },
+    let (mut captured, job_receipts) = match said {
+        Said::Turn(turn, receipts) => (turn, receipts),
+        Said::Posts { memories } => (
+            CapturedTurn {
+                model: route_model_key(&route.model),
+                original: posts.around((&source.message_id, text), memories, previews, cap),
+            },
+            Vec::new(),
+        ),
     };
     captured
         .original
@@ -401,6 +404,7 @@ async fn record_message(
         audience: Audience::SlackRoom(GrantDigest::of(&[])),
         grant: GrantDigest::of(&[]),
         captured,
+        job_receipts,
         room_message: Some(source),
     };
     append(runner, window, record).await;
@@ -411,6 +415,7 @@ pub(super) struct Record {
     pub(super) audience: Audience,
     pub(super) grant: GrantDigest,
     pub(super) captured: CapturedTurn,
+    pub(super) job_receipts: Vec<dekopon_core::spool::Receipt>,
     pub(super) room_message: Option<RoomMessage>,
 }
 
@@ -430,6 +435,7 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
             audience,
             grant,
             captured,
+            job_receipts,
             room_message,
         } = record;
         let at = SystemTime::now();
@@ -444,7 +450,7 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
         journal
             .append_turn(
                 &stem,
-                Vec::new(),
+                job_receipts,
                 prior.next_notice,
                 Vec::new(),
                 &journal::Entry {

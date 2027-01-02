@@ -1945,11 +1945,17 @@ async fn only_leaving_persisted_history_releases_the_spool_with_the_eviction_rea
         journal.attach_spools(broker.leg_client().unwrap());
         let now = SystemTime::now();
         append_user(&journal, STEM, now, "first");
-        append_turn(&journal, STEM, now, &spool_turn(reason), None);
+        let live = crate::spools::Live::default();
+        let held = live.mint().unwrap();
+        let mut turn = spool_turn(reason);
+        turn.original
+            .insert(2, spool_turn(&held).original.remove(1));
+        append_turn(&journal, STEM, now, &turn, None);
         append_user(&journal, STEM, now, "last");
         forget_at(&journal, STEM, 0);
         forget_at(&journal, STEM, 1);
         assert_eq!(header_ids(&journal.path(STEM)), [3]);
+        assert!(journal.marked_spools().unwrap().contains(&held));
         assert!(files.lock().removed.is_empty());
         match reason {
             "forget" => forget_at(&journal, STEM, 0),

@@ -344,17 +344,26 @@ impl StageOut {
             return Ok(());
         }
         let strategy = evaluator.budget.strategy().map(Arc::as_ref);
-        let mut text = match job.fit_for(Some(id), |text| {
+        let (mut text, shown) = match job.fit_for(Some(id), |text| {
             self.fits_job(text, &evaluator.output, strategy)
         }) {
-            Ok((text, _)) => text,
+            Ok((text, _)) => (text, Some(job)),
             Err(error) => {
                 if self.terminal() {
                     evaluator.output.fit_job_metadata(error.minimum.len());
                 }
-                error.minimum
+                (error.minimum, job.receipt.spool().map(|_| job))
             }
         };
+        if let Some(job) = shown
+            && !self.terminal()
+            && self.destination != Destination::Discard
+            && !text.is_empty()
+        {
+            evaluator
+                .output
+                .streamed(id, job, crate::limits::Placement::Redirected);
+        }
         let diagnostics = match self.destination {
             Destination::Buffer(_, Stream::Stderr) | Destination::Diagnostics => true,
             Destination::Pipe | Destination::Terminal => stream == OutputStream::Stderr,
@@ -398,6 +407,13 @@ impl StageOut {
                 }
             } else {
                 self.value(evaluator, result)?;
+                if let Some(job) = shown
+                    && self.terminal()
+                {
+                    evaluator
+                        .output
+                        .streamed(id, job, crate::limits::Placement::Terminal);
+                }
             }
         }
         Ok(())

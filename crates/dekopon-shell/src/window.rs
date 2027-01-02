@@ -271,6 +271,11 @@ impl Window {
         self.render_at(path, self.width())
     }
 
+    pub(crate) fn keeps_end(&self, end: u64) -> bool {
+        end <= self.head.len() as u64
+            || end > self.total.bytes.saturating_sub(self.tail.len() as u64)
+    }
+
     pub(crate) fn check_utf8(&self, first: &[u8], last: &[u8]) -> Result<(), std::str::Utf8Error> {
         std::str::from_utf8(first.get(..self.head.len()).unwrap_or(first))?;
         let (_, tail) = last.split_at(last.len().saturating_sub(self.tail.len()));

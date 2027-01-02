@@ -207,7 +207,10 @@ pub(super) async fn recall<'a>(
     if let (Some(moves), Some(_), Some(window)) = (moves, &room_message, window) {
         slack_history::carry_moves(&recall, window, &who.identifiers, moves).await;
     }
-    let mut deferred = Deferred::default();
+    let mut deferred = Deferred {
+        spools: Arc::clone(&turn.spools),
+        ..Deferred::default()
+    };
     let mut recalled_journal = None;
     let mut recalled_notice = None;
     let mut past = None;

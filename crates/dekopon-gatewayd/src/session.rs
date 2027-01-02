@@ -3920,7 +3920,6 @@ impl TurnFile {
 pub(crate) struct SessionSteers {
     calls: CallBudget,
     script_notes: Option<Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>>,
-    spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
     gate: SessionGate,
@@ -4126,20 +4125,11 @@ impl SessionSteers {
                     shown.push(Shown::new(message.text).with_receipt(receipt));
                 }
                 participants::Authorized::Notice(mut notice, deliveries) => {
-                    if let MessageId::Job { id, .. } = &notice.message_id {
-                        self.jobs.report_taken(*id);
-                        let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
-                            id: *id,
-                            reply: notice.reply.clone(),
-                            ticket,
-                        });
-                        self.turn.endings.lock().joined.extend(ended);
-                    }
-                    self.tracking.absorb(notice.tracking);
-                    self.raw_texts.lock().push(TakenSteer::Notice);
-                    shown.push(if let MessageId::Job { receipt, .. } = &notice.message_id {
+                    if let MessageId::Job { id, receipt, .. } = &notice.message_id {
                         if let Some(receipt) = receipt {
-                            self.spools.notice(&receipt.result.output.receipt);
+                            for saved in receipt.result.output.saved_receipts() {
+                                self.turn.spools.job(saved);
+                            }
                             if !receipt.result.subagents.is_empty() {
                                 notice
                                     .text
@@ -4154,6 +4144,17 @@ impl SessionSteers {
                                 );
                             }
                         }
+                        self.jobs.report_taken(*id);
+                        let ended = deliveries.into_iter().map(|ticket| JoinedEnding {
+                            id: *id,
+                            reply: notice.reply.clone(),
+                            ticket,
+                        });
+                        self.turn.endings.lock().joined.extend(ended);
+                    }
+                    self.tracking.absorb(notice.tracking);
+                    self.raw_texts.lock().push(TakenSteer::Notice);
+                    shown.push(if let MessageId::Job { .. } = &notice.message_id {
                         Shown::expecting_reply(notice.text)
                     } else {
                         Shown::new(notice.text)

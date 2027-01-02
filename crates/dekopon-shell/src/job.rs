@@ -108,6 +108,8 @@ pub struct JobOutput {
     text: JobText,
     pub(crate) channels: Channels<JobOutput>,
     pub receipt: dekopon_core::spool::Receipt,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) nested: Vec<dekopon_core::spool::Receipt>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,6 +119,12 @@ enum JobText {
 }
 
 impl JobOutput {
+    pub fn saved_receipts(&self) -> impl Iterator<Item = &dekopon_core::spool::Receipt> {
+        std::iter::once(&self.receipt)
+            .chain(&self.nested)
+            .filter(|receipt| receipt.spool().is_some())
+    }
+
     #[must_use]
     pub fn last_line(&self) -> Option<&str> {
         match &self.text {
@@ -136,6 +144,7 @@ impl JobOutput {
             text: JobText::Inline(text, strategy),
             channels: Channels::Combined,
             receipt,
+            nested: Vec::new(),
         }
     }
 
@@ -147,6 +156,7 @@ impl JobOutput {
             text: JobText::Cut(window),
             channels: Channels::Combined,
             receipt,
+            nested: Vec::new(),
         }
     }
 
@@ -284,6 +294,8 @@ pub trait JobControl: Send + Sync {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
 
     fn printed(&self, _print: crate::limits::JobPrint) {}
+
+    fn showed_job_output(&self, _receipt: &dekopon_core::spool::Receipt) {}
 
     fn refresh(&self, _ids: &[JobId]) {}
 

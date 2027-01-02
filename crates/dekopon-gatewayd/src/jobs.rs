@@ -38,6 +38,7 @@ use crate::{
         stop::{StoppedChildren, prefix},
     },
     routes::BoundRoute,
+    spools::Live,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
     },
@@ -316,6 +317,7 @@ struct Row {
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
+    pending_spool: Option<Live>,
     report: Report,
     file: Option<Arc<JobFile>>,
     recovered: Option<Duration>,
@@ -521,6 +523,7 @@ impl Table {
             cancel: None,
             stop: None,
             waiters: 0,
+            pending_spool: None,
             report: Report::NotOwed,
             file: None,
             recovered: None,
@@ -906,6 +909,9 @@ impl Jobs {
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
+            if waited || row.report.is_owed() {
+                row.pending_spool = Live::pending(&result.output);
+            }
             Some((
                 result,
                 (waited, row.report.is_owed()),
@@ -1127,6 +1133,10 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, scope, .. } => {
+                            if let Some(context) = context {
+                                context.spools.protect_output(&result.output);
+                            }
+                            row.pending_spool = None;
                             if row.report != Report::WithTurn
                                 && let Some(file) = row.file.take()
                             {
@@ -1348,6 +1358,13 @@ impl Jobs {
             && row.report == from
         {
             row.report = to;
+            row.pending_spool = if to.is_owed()
+                && let RowState::Finished { result, .. } = &row.state
+            {
+                Live::pending(&result.output)
+            } else {
+                None
+            };
         }
     }
 
@@ -2175,6 +2192,7 @@ pub(crate) struct JobContext {
     turn_received_at: BidTime,
     job: Option<JobId>,
     recording: Recording,
+    spools: Arc<Live>,
     history: Option<History>,
     jobs: Arc<Jobs>,
     owner: JobOwner,
@@ -2209,6 +2227,7 @@ impl JobContext {
             turn_received_at: message.asked_at(),
             job: None,
             recording: Recording::None,
+            spools: Arc::default(),
             history: None,
             anchor,
             broker,
@@ -2263,6 +2282,7 @@ impl JobContext {
         history: History,
         turn: Arc<crate::session::TurnFile>,
     ) -> Self {
+        self.spools = Arc::clone(&turn.spools);
         self.recording = Recording::Turn(turn);
         self.history = Some(history);
         self
@@ -2320,6 +2340,7 @@ impl JobContext {
             turn_received_at,
             job: None,
             recording: Recording::None,
+            spools: Arc::default(),
             history: None,
             anchor: anchor.unstored(),
             broker,
@@ -2657,6 +2678,7 @@ impl JobControl for JobContext {
             };
             helper.notes.lock().started_job(id, starter);
         }
+        context.spools = Arc::default();
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
@@ -2691,10 +2713,12 @@ impl JobControl for JobContext {
             Trigger::Probe => dekopon_shell::Kept::Failed {
                 reason: "checks and digests don't keep full output".into(),
             },
-            Trigger::Message | Trigger::Wake | Trigger::Job => {
-                crate::spools::Live::default().keep(invoker, whole)
-            }
+            Trigger::Message | Trigger::Wake | Trigger::Job => self.spools.keep(invoker, whole),
         }
+    }
+
+    fn showed_job_output(&self, receipt: &Receipt) {
+        self.spools.job(receipt);
     }
 
     fn file(

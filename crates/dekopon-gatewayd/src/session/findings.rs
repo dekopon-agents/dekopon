@@ -94,6 +94,7 @@ impl Chat<'_> {
                         Item::Assistant(Kept::new(text, cap)),
                     ],
                 },
+                job_receipts: Vec::new(),
                 room_message: None,
             },
         )

@@ -231,7 +231,6 @@ pub(super) async fn equip(
         questions,
         wakes: wakes.clone(),
         jobs: Arc::clone(&runner.jobs),
-        spools: Arc::clone(&deferred.spools),
         tracking: message.tracking.clone(),
         inventory,
         gate: runner.gate.clone(),

@@ -6,26 +6,25 @@ use std::{
 
 use dekopon_broker_protocol::{BrokerClient, ClientError, SpoolOperation};
 use dekopon_concurrency::Mutex;
+use dekopon_core::spool::Receipt;
 use tokio::runtime::Handle;
 use tracing::Instrument as _;
 
 use crate::journal::Journal;
 
-static LIVE: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new("spools.live", HashSet::new()));
+static LIVE: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new("spools.live", HashMap::new()));
 
-pub(crate) struct Live(Mutex<Pending>);
+pub(crate) fn live_ids() -> HashSet<String> {
+    LIVE.lock().keys().cloned().collect()
+}
+
+pub(crate) struct Live(Mutex<HashMap<String, Option<Receipt>>>);
 
 impl Default for Live {
     fn default() -> Self {
-        Self(Mutex::new("spools.pending", Pending::default()))
+        Self(Mutex::new("spools.pending", HashMap::new()))
     }
-}
-
-#[derive(Default)]
-struct Pending {
-    ids: Vec<String>,
-    jobs: Vec<dekopon_core::spool::Receipt>,
 }
 
 pub(crate) fn spool_id(value: u128) -> String {
@@ -46,25 +45,55 @@ impl Live {
         }
     }
 
-    pub(crate) fn notice(&self, receipt: &dekopon_core::spool::Receipt) {
-        if let Some((id, _)) = receipt.spool() {
-            LIVE.lock().insert(id.to_owned());
-            let mut pending = self.0.lock();
-            pending.ids.push(id.to_owned());
-            pending.jobs.push(receipt.clone());
+    fn hold(&self, id: &str, receipt: Option<&Receipt>) {
+        let mut pending = self.0.lock();
+        let marker = pending.entry(id.to_owned()).or_insert_with(|| {
+            *LIVE.lock().entry(id.to_owned()).or_default() += 1;
+            None
+        });
+        if let Some(receipt) = receipt {
+            *marker = Some(receipt.clone());
         }
     }
 
-    pub(crate) fn take_jobs(&self) -> Vec<dekopon_core::spool::Receipt> {
-        std::mem::take(&mut self.0.lock().jobs)
+    pub(crate) fn pending(output: &dekopon_shell::JobOutput) -> Option<Self> {
+        output.saved_receipts().next()?;
+        let live = Self::default();
+        live.protect_output(output);
+        Some(live)
+    }
+
+    pub(crate) fn protect_output(&self, output: &dekopon_shell::JobOutput) {
+        for receipt in output.saved_receipts() {
+            if let Some((id, _)) = receipt.spool() {
+                self.hold(id, None);
+            }
+        }
+    }
+
+    pub(crate) fn job(&self, receipt: &Receipt) {
+        if let Some((id, _)) = receipt.spool() {
+            self.hold(id, Some(receipt));
+        }
+    }
+
+    pub(crate) fn jobs(&self) -> Vec<Receipt> {
+        self.0.lock().values().flatten().cloned().collect()
+    }
+
+    pub(crate) fn take_jobs(&self) -> Vec<Receipt> {
+        self.0
+            .lock()
+            .values_mut()
+            .filter_map(Option::take)
+            .collect()
     }
 
     pub(crate) fn mint(&self) -> Result<String, getrandom::Error> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let id = spool_id(u128::from_be_bytes(bytes));
-        LIVE.lock().insert(id.clone());
-        self.0.lock().ids.push(id.clone());
+        self.hold(&id, None);
         Ok(id)
     }
 }
@@ -72,8 +101,13 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         let mut live = LIVE.lock();
-        for id in &self.0.get_mut().ids {
-            live.remove(id);
+        for id in self.0.get_mut().keys() {
+            if let Some(owners) = live.get_mut(id) {
+                *owners -= 1;
+                if *owners == 0 {
+                    live.remove(id);
+                }
+            }
         }
     }
 }
@@ -154,8 +188,10 @@ impl Markers {
                 && let Ok(mut last) = Arc::try_unwrap(handle)
             {
                 self.0.remove(id);
-                last.removal = Some((Arc::clone(owner), reason));
-                retired.push(last);
+                if !LIVE.lock().contains_key(id) {
+                    last.removal = Some((Arc::clone(owner), reason));
+                    retired.push(last);
+                }
             }
         }
     }
@@ -214,12 +250,10 @@ pub(crate) async fn sweep(
             return Err(ClientError::UnexpectedResponse);
         }
         after = Some(last.id.clone());
-        // Take live ids first so a turn moving from pending to persisted cannot fall between snapshots.
-        let mut marked = LIVE.lock().clone();
-        if let Some(journal) = journal {
+        let marked = if let Some(journal) = journal {
             let journal = Arc::clone(journal);
-            match dekopon_concurrency::offload(move || journal.marked_spools()).await {
-                Ok(Ok(stored)) => marked.extend(stored),
+            match dekopon_concurrency::offload(move || journal.spools_in_use()).await {
+                Ok(Ok(ids)) => ids,
                 Ok(Err(error)) => {
                     dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: error.label(), error: &error);
                     return Ok(());
@@ -229,7 +263,9 @@ pub(crate) async fn sweep(
                     return Ok(());
                 }
             }
-        }
+        } else {
+            live_ids()
+        };
         for spool in entries {
             if !marked.contains(&spool.id) && spool.modified < before {
                 let elapsed = now.duration_since(spool.modified).unwrap_or_default();
