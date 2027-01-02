@@ -3092,7 +3092,7 @@ fn resolve_assets(
                     problems.push(ConfigProblem::AssetsPathContainsJournal);
                 }
             }
-            Err(error) => problems.push(ConfigProblem::AssetsPathUnresolved { kind: error.kind() }),
+            Err(error) => problems.push(ConfigProblem::MemoryPathUnresolved { kind: error.kind() }),
         }
     }
     Some(dir)
@@ -3156,6 +3156,8 @@ pub enum ConfigProblem {
     AssetsPathRequired,
     #[error("sessions.assets.path could not resolve ({kind:?})")]
     AssetsPathUnresolved { kind: io::ErrorKind },
+    #[error("sessions.memory.path could not resolve ({kind:?})")]
+    MemoryPathUnresolved { kind: io::ErrorKind },
     #[error("sessions.assets.path equals sessions.memory.path")]
     AssetsPathEqualsJournal,
     #[error("sessions.assets.path is inside sessions.memory.path")]
@@ -3674,6 +3676,12 @@ routes:
             (
                 "memory: {path: journal}, assets: {path: /dev/null/assets}",
                 ConfigProblem::AssetsPathUnresolved {
+                    kind: std::io::ErrorKind::NotADirectory,
+                },
+            ),
+            (
+                "memory: {path: /dev/null/journal}, assets: {path: assets}",
+                ConfigProblem::MemoryPathUnresolved {
                     kind: std::io::ErrorKind::NotADirectory,
                 },
             ),
