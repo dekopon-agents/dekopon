@@ -121,7 +121,7 @@ pub(crate) struct Line {
 }
 
 #[derive(Clone, Copy)]
-enum Lines {
+pub(super) enum Lines {
     BeforeTheLead,
     WithTheStep,
 }
@@ -833,6 +833,7 @@ pub(super) struct Heard {
     pub(super) room: Option<RoomText>,
 }
 
+#[derive(Clone)]
 pub(super) struct Listening {
     pub(super) broker: ResolvedBroker,
     pub(super) route: BoundRoute,
@@ -854,7 +855,7 @@ impl Listening {
     }
 
     pub(super) async fn drain(&self, mode: DrainMode) -> Taken {
-        self.introduced(Lines::WithTheStep, |mailbox| {
+        self.introduced(Lines::WithTheStep, &mut BTreeSet::new(), |mailbox| {
             mailbox.take(&self.cancellation, mode)
         })
         .await
@@ -867,7 +868,7 @@ impl Listening {
         receipts: &mut Dispositions,
     ) -> Vec<Heard> {
         let lines = self
-            .introduced(Lines::BeforeTheLead, |mailbox| {
+            .introduced(Lines::BeforeTheLead, &mut BTreeSet::new(), |mailbox| {
                 mailbox.before_the_lead(&self.cancellation)
             })
             .await
@@ -885,15 +886,19 @@ impl Listening {
         heard
     }
 
-    async fn introduced<T>(&self, lines: Lines, take: impl FnOnce(&mut Mailbox) -> T) -> Option<T> {
-        let mut unanswered = BTreeSet::new();
+    pub(super) async fn introduced<T>(
+        &self,
+        lines: Lines,
+        unanswered: &mut BTreeSet<Subject>,
+        take: impl FnOnce(&mut Mailbox) -> T,
+    ) -> Option<T> {
         loop {
             let line = {
                 let mut floor = self.gate.in_flight.lock();
                 let Some(Holder::Session(mailbox)) = floor.holders.get_mut(&self.key) else {
                     return None;
                 };
-                match mailbox.unintroduced(&self.cancellation, lines, &unanswered) {
+                match mailbox.unintroduced(&self.cancellation, lines, unanswered) {
                     Some(line) => line,
                     None => return Some(take(mailbox)),
                 }
@@ -921,9 +926,9 @@ impl Listening {
         let FollowUp {
             message, receipts, ..
         } = entry;
+        let keep = slack_history::enabled(&self.route, &message);
         let (text, kept) = match by {
-            Introduction::NotNeeded => (companion(Overheard(&message))?, None),
-            Introduction::Registered(speaker) => {
+            Introduction::Registered(speaker) if keep => {
                 let text = companion(Overheard(&message))?;
                 let authored = message.slack_authored().unwrap_or(&message.text);
                 let with_preview = message
@@ -936,6 +941,9 @@ impl Listening {
                     Some((attributed_prompt(Some(&speaker), &words), with_preview)),
                 )
             }
+            Introduction::NotNeeded | Introduction::Registered(_) => {
+                (companion(Overheard(&message))?, None)
+            }
             Introduction::Unregistered => {
                 let prefix = message.tracking.time_line(String::new());
                 let text = slack_history::unregistered(
@@ -943,13 +951,16 @@ impl Listening {
                     &message,
                     Shown::MAX_BYTES.saturating_sub(prefix.len()),
                 );
-                let cap = slack_history::capture_cap(&self.route);
-                let kept = if text.len() <= cap {
-                    text.clone()
-                } else {
-                    slack_history::unregistered(&self.route, &message, cap)
-                };
-                (text, Some((kept, false)))
+                let kept = keep.then(|| {
+                    let cap = slack_history::capture_cap(&self.route);
+                    let quote = if text.len() <= cap {
+                        text.clone()
+                    } else {
+                        slack_history::unregistered(&self.route, &message, cap)
+                    };
+                    (quote, false)
+                });
+                (text, kept)
             }
         };
         let room = kept

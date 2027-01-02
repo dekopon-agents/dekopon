@@ -1168,7 +1168,7 @@ impl Running {
             refused: BTreeSet::new(),
             follow: route.follow_key(&message.conversation),
             rest: overheard::Rest::Waiting,
-            introductions: slack_history::enabled(route, message).then(BTreeMap::new),
+            introductions: slack_history::needs_introductions(route, message).then(BTreeMap::new),
             turn: turn_ids(message),
             reader: None,
         })

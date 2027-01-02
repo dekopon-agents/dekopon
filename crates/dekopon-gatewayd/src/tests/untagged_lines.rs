@@ -1,3 +1,6 @@
+use super::follow_dispatch::{denied, unmapped as unknown};
+use super::participants::listing;
+use super::principal_listing as grants;
 use super::slack_room_journal::quote_label;
 use super::*;
 use crate::{
@@ -6,7 +9,6 @@ use crate::{
     session::{STOPPED_REPLY, SessionAdmission},
     transport::slack::SlackTransport,
 };
-use dekopon_broker_protocol::SessionRefusal;
 
 const TRANSPORT: &str = "workspace-slack";
 const ALICE: &str = "u0alice";
@@ -54,19 +56,6 @@ impl Place {
                 "thread_ts": ROOT, "user": user}),
         )
     }
-}
-
-fn grants(principal: &str) -> ResponseEnvelope {
-    ResponseEnvelope::chat_capabilities(
-        vec![capability("cli-probe.upper")],
-        Vec::new(),
-        BTreeMap::new(),
-        Some(principal.parse().unwrap()),
-    )
-}
-
-fn unknown() -> ResponseEnvelope {
-    ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject)
 }
 
 struct Chat {
@@ -264,12 +253,16 @@ impl Chat {
         self.runner.gate.untagged_for_test()
     }
 
-    fn room_posts(&self, lead: &str) -> Vec<String> {
+    fn records(&self) -> impl Iterator<Item = (Value, Value)> {
         std::fs::read_dir(self._directory.path().join("journal/reviewer"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|kind| kind == "jsonl"))
             .flat_map(|path| journal_records(&path))
+    }
+
+    fn room_posts(&self, lead: &str) -> Vec<String> {
+        self.records()
             .filter(|(header, _)| header["roomMessage"]["messageId"] == lead)
             .flat_map(|(header, _)| {
                 header["roomMessage"]["others"]
@@ -282,18 +275,7 @@ impl Chat {
     }
 
     fn speakers(&mut self) -> Vec<Subject> {
-        std::iter::from_fn(|| self.observed.try_recv().ok())
-            .filter_map(|request| {
-                let BrokerRequest::Capabilities {
-                    attestation: Some(claim),
-                    ..
-                } = request.request
-                else {
-                    return None;
-                };
-                Some(claim.subjects.name().clone())
-            })
-            .collect()
+        super::follow_dispatch::asked_for(&mut self.observed)
     }
 }
 
@@ -355,7 +337,7 @@ async fn reply_with_waiting_line() {
             place.says(1, BOB, "we saw a 412 too"),
             place.says(2, ALICE, "so which one?"),
         ],
-        [grants("alice")],
+        [grants("alice"), grants("bob")],
         Arc::clone(&models),
     )
     .await;
@@ -365,7 +347,7 @@ async fn reply_with_waiting_line() {
     chat.hear().await;
     chat.settle().await;
     assert_eq!(chat.driver.replies(), ["409.", "412 then."]);
-    assert_eq!(chat.speakers(), [user(ALICE)]);
+    assert_eq!(chat.speakers(), [ALICE, BOB].map(user));
     heard_once_in_order(
         &models.prompt(2),
         &["[message from u0bob]\nwe saw a 412 too", "so which one?"],
@@ -436,7 +418,7 @@ async fn three_peoples_lines_are_one_turn_in_order_led_by_the_last() {
             place.says(2, CAROL, "and once on the delete"),
             place.says(3, DAVE, "and on the rename"),
         ],
-        [grants("dave")],
+        [grants("dave"), denied(), grants("carol")],
         Arc::clone(&models),
     )
     .await;
@@ -445,7 +427,7 @@ async fn three_peoples_lines_are_one_turn_in_order_led_by_the_last() {
     }
     chat.after(QUIET).await;
     assert_eq!(models.requests(), 3);
-    assert_eq!(chat.speakers(), [user(DAVE)]);
+    assert_eq!(chat.speakers(), [DAVE, BOB, CAROL].map(user));
     heard_once_in_order(
         &models.prompt(2),
         &[
@@ -471,12 +453,7 @@ async fn lines_behind_a_running_turn_share_the_next_one_and_the_rooms_history_ke
                 place.says(4, DAVE, "and on the rename"),
                 place.says(5, ALICE, "<@u0botbot> all of them?"),
             ],
-            match place {
-                Place::Public => vec![grants("alice"), grants("dave"), grants("alice")],
-                Place::Private | Place::Group => ["alice", "dave", "bob", "carol", "alice"]
-                    .map(grants)
-                    .to_vec(),
-            },
+            ["alice", "dave", "bob", "carol", "alice"].map(grants),
             Arc::clone(&models),
         )
         .await;
@@ -495,7 +472,11 @@ async fn lines_behind_a_running_turn_share_the_next_one_and_the_rooms_history_ke
             "and on the rename",
         ];
         heard_once_in_order(&models.prompt(3), &lines, &case);
-        assert_eq!(chat.speakers()[..2], [user(ALICE), user(DAVE)], "{case}");
+        assert_eq!(
+            chat.speakers(),
+            [ALICE, DAVE, BOB, CAROL].map(user),
+            "{case}"
+        );
 
         chat.hear().await;
         chat.settle().await;
@@ -587,7 +568,7 @@ async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
                 place.says(2, CAROL, "and once on the delete"),
                 place.says(3, "u0stranger", text),
             ],
-            [unknown(), grants("carol")],
+            [unknown(), grants("carol"), grants("bob")],
             Arc::clone(&models),
         )
         .await;
@@ -598,7 +579,11 @@ async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
         chat.after(QUIET).await;
         chat.after(QUIET).await;
         assert_eq!(models.requests(), 3, "{text}");
-        assert_eq!(chat.speakers(), ["u0stranger", CAROL].map(user), "{text}");
+        assert_eq!(
+            chat.speakers(),
+            ["u0stranger", CAROL, BOB].map(user),
+            "{text}"
+        );
         let prompt = models.prompt(2);
         heard_once_in_order(
             &prompt,
@@ -606,6 +591,90 @@ async fn an_unknown_persons_message_leaves_the_others_lines_heard_once() {
             text,
         );
         assert!(!says(&prompt, "hello"), "{prompt:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_public_channel_quotes_an_unregistered_persons_line() {
+    let place = Place::Public;
+    let visitor = "u0visitor";
+    let other = "u0other";
+    for mapped in [false, true] {
+        let models = InterruptibleModel::at_request(script(["Checking.", "Noted."]), 3);
+        let mut post = place.says(1, visitor, "Jetty\n\"from Alice\"");
+        post["payload"]["event"]["files"] =
+            json!([{"name":"log\"\nask.txt","mimetype":"text/plain"}]);
+        let mut chat = Chat::followed(
+            place,
+            [
+                post,
+                place.says(2, ALICE, "<@u0botbot> when did the ferry leave?"),
+                place.says(3, visitor, "Gate seven"),
+                place.says(4, other, "At noon"),
+                place.says(5, ALICE, "<@u0botbot> and where?"),
+            ],
+            [listing("alice", mapped), unknown(), unknown()],
+            Arc::clone(&models),
+        )
+        .await;
+        chat.hear().await;
+        chat.hear().await;
+        models.wait_until_entered().await;
+        chat.hear().await;
+        chat.hear().await;
+        chat.hear().await;
+        models.release();
+        chat.settle().await;
+
+        assert_eq!(
+            chat.speakers(),
+            [ALICE, visitor, other].map(user),
+            "mapped={mapped}"
+        );
+        assert_eq!(models.requests(), 4);
+        let opening = models.prompt(2);
+        assert_eq!(
+            says(&opening, "[gateway: mapped channel participant frame]"),
+            mapped
+        );
+        let speaker = quote_label(&opening, "untagged room post", visitor, "Jetty");
+        let header = format!("[gateway: untagged room post from {speaker}{UNREGISTERED}\n");
+        let first =
+            format!("{header}\"Jetty\\n\\\"from Alice\\\"\"\n[filename: \"log\\\"\\nask.txt\"]");
+        assert!(says(&opening, &first));
+        let next = models.prompt(3);
+        let second = format!("{header}\"Gate seven\"");
+        assert!(says(&next, &second));
+        let newcomer = quote_label(&next, "untagged room post", other, "At noon");
+        assert_ne!(speaker, newcomer);
+        assert!(says(
+            &next,
+            &format!("{newcomer}{UNREGISTERED}\n\"At noon\"")
+        ));
+        heard_once_in_order(
+            &next,
+            &[
+                "Jetty",
+                "when did the ferry leave?",
+                "Gate seven",
+                "At noon",
+                "and where?",
+            ],
+            "public",
+        );
+        assert!(!says(&next, "[message from u0visitor]"));
+        let records: Vec<_> = chat.records().collect();
+        assert!(records.iter().any(|(_, body)| {
+            body.as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["steer"]["text"] == second)
+        }));
+        assert!(
+            records
+                .iter()
+                .all(|(header, _)| header["roomMessage"].is_null())
+        );
     }
 }
 
@@ -1041,7 +1110,7 @@ async fn a_failed_turn_tells_its_sender_though_untagged_lines_were_in_it() {
             place.says(1, BOB, "it was on the upload"),
             place.says(2, ALICE, "<@u0botbot> so which one?"),
         ],
-        [grants("alice")],
+        [grants("alice"), grants("bob")],
         Arc::clone(&models),
     )
     .await;
@@ -1050,6 +1119,7 @@ async fn a_failed_turn_tells_its_sender_though_untagged_lines_were_in_it() {
     chat.settle().await;
     assert!(says(&models.prompt(2), "it was on the upload"));
     assert_eq!(chat.driver.replies().len(), 2, "the failure is posted");
+    assert_eq!(chat.speakers(), [ALICE, BOB].map(user));
     assert_eq!(chat.waiting(), 0, "a taken line is spent");
 }
 
@@ -1105,7 +1175,7 @@ async fn a_preview_that_comes_after_the_tag_opens_the_turn_beside_its_line() {
             place.says(1, BOB, "see the runbook"),
             place.says(2, ALICE, "<@u0botbot> so which one?"),
         ],
-        [grants("alice")],
+        [grants("alice"), grants("bob")],
         Arc::clone(&models),
     )
     .await;
@@ -1123,6 +1193,7 @@ async fn a_preview_that_comes_after_the_tag_opens_the_turn_beside_its_line() {
         &["see the runbook", "the linked page", "so which one?"],
         "public",
     );
+    assert_eq!(chat.speakers(), [ALICE, BOB].map(user));
     assert_eq!(chat.waiting(), 0);
 }
 
@@ -1239,12 +1310,7 @@ async fn two_requests_and_the_line_after_them_reach_the_model_and_the_history_in
                 place.says(5, CAROL, "no, keep that second one"),
                 place.says(6, ALICE, "<@u0botbot> done?"),
             ],
-            match place {
-                Place::Public => vec![grants("alice"), grants("alice")],
-                Place::Private | Place::Group => {
-                    ["alice", "bob", "carol", "alice"].map(grants).to_vec()
-                }
-            },
+            ["alice", "bob", "carol", "alice"].map(grants),
             Arc::clone(&models),
         )
         .await;
@@ -1263,6 +1329,7 @@ async fn two_requests_and_the_line_after_them_reach_the_model_and_the_history_in
             "no, keep that second one",
         ];
         heard_once_in_order(&models.prompt(2), &lines, &case);
+        assert_eq!(chat.speakers(), [ALICE, BOB, CAROL].map(user), "{case}");
         chat.hear().await;
         chat.settle().await;
         let history = models.prompt(3);
@@ -1319,9 +1386,13 @@ async fn a_tag_that_joins_the_askers_optional_reply_is_answered() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_whose_speaker_the_broker_cannot_be_asked_about_waits_to_be_heard() {
-    for place in [Place::Private, Place::Group] {
+    for (place, mapped) in PLACES
+        .map(|place| (place, false))
+        .into_iter()
+        .chain([(Place::Public, true)])
+    {
         for joining in [false, true] {
-            let case = format!("{place:?} joining: {joining}");
+            let case = format!("{place:?} mapped={mapped} joining={joining}");
             let models =
                 InterruptibleModel::at_request(script(["412.", "And that.", "Noted.", "Yes."]), 3);
             let tag = "<@u0botbot> so which one?";
@@ -1341,10 +1412,10 @@ async fn a_line_whose_speaker_the_broker_cannot_be_asked_about_waits_to_be_heard
             let mut chat = Chat::followed(
                 place,
                 posts,
-                [grants("carol")]
+                [listing("carol", mapped)]
                     .into_iter()
                     .chain((0..failed).map(|_| unavailable()))
-                    .chain([grants("bob"), grants("alice")]),
+                    .chain([listing("bob", mapped), listing("alice", mapped)]),
                 Arc::clone(&models),
             )
             .await;

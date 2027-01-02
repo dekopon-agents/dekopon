@@ -462,7 +462,7 @@ pub(super) fn denied() -> ResponseEnvelope {
     })
 }
 
-fn asked_for(
+pub(super) fn asked_for(
     observed: &mut mpsc::UnboundedReceiver<dekopon_broker_protocol::RequestEnvelope>,
 ) -> Vec<Subject> {
     std::iter::from_fn(|| observed.try_recv().ok())
