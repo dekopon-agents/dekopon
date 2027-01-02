@@ -18,7 +18,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::offload;
 use dekopon_core::{
     AgentId, AttestedSubject, FileHygieneError, Subject,
-    fragments::{self, FragmentError, MergeRules},
+    fragments::{self, FragmentError},
 };
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
@@ -62,11 +62,7 @@ pub const DISCORD_ENDPOINT: &str = "https://discord.com";
 pub const TELEGRAM_ENDPOINT: &str = "https://api.telegram.org";
 pub const WHATSAPP_GRAPH_ENDPOINT: &str = "https://graph.facebook.com";
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-pub enum ConfigApiVersion {
-    #[serde(rename = "dekopon.dev/gatewayd/v1alpha1")]
-    V1Alpha1,
-}
+pub use fragments::GatewayApiVersion as ConfigApiVersion;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -230,17 +226,12 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
                         "model {name:?}: remove the name field, the map key already names the model"
                     ));
                 }
-                match settings
-                    .as_mapping_mut()
-                    .and_then(|fields| fields.remove("mount"))
-                {
-                    None | Some(Value::Bool(true)) => {
+                match fragments::model_mount(&mut settings) {
+                    Ok(true) => {
                         implicit.insert(name.clone());
                     }
-                    Some(Value::Bool(false)) => {}
-                    Some(_) => {
-                        problems.push(format!("model {name:?}: mount must be true or false"))
-                    }
+                    Ok(false) => {}
+                    Err(error) => problems.push(format!("model {name:?}: {error}")),
                 }
                 match serde_yaml::from_value(settings) {
                     Ok(model) => models.push(model),
@@ -1405,11 +1396,6 @@ pub(crate) fn load_settings(
     }
 }
 
-const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &["models", "routes"],
-    concatenated: &["transports"],
-};
-
 fn check_route_shape(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
     if mapping.contains_key("privateThreadModels") {
         return Err(serde::de::Error::custom(
@@ -1479,27 +1465,31 @@ fn load_fragments(
         parsed.push((path.clone(), mapping));
     }
     let incomplete = !refusals.is_empty();
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     if let Some(refusal) = refusal {
         refusals.push(refusal.into());
     }
     if incomplete {
         return (None, refusals);
     }
-    let mut config =
-        match serde_yaml::from_value::<GatewaydConfig>(serde_yaml::Value::Mapping(merged)) {
-            Ok(config) => config,
-            Err(source) => {
-                refusals.push(
-                    locate_route_refusal(sources).unwrap_or(ConfigError::Decode {
-                        path: Some(directory.to_path_buf()),
-                        source,
-                    }),
-                );
-                return (None, refusals);
+    let config = match serde_yaml::from_value::<GatewaydConfig>(serde_yaml::Value::Mapping(merged))
+    {
+        Ok(mut config) => {
+            config.models.fragment_files = Some(model_files);
+            config
+        }
+        Err(source) => {
+            let before_routes = refusals.len();
+            refusals.extend(locate_route_refusals(sources));
+            if refusals.len() == before_routes {
+                refusals.push(ConfigError::Decode {
+                    path: Some(directory.to_path_buf()),
+                    source,
+                });
             }
-        };
-    config.models.fragment_files = Some(model_files);
+            return (None, refusals);
+        }
+    };
     match resolve_with_service(
         config,
         first,
@@ -1517,13 +1507,13 @@ fn load_fragments(
 }
 
 // A merged mapping decodes without positions, so a route refusal is re-read from its own fragment.
-fn locate_route_refusal(sources: &SourceSnapshot) -> Option<ConfigError> {
+fn locate_route_refusals(sources: &SourceSnapshot) -> impl Iterator<Item = ConfigError> {
     #[derive(Deserialize)]
     struct FragmentRoutes {
         #[serde(default, rename = "routes", deserialize_with = "folders::read")]
         _routes: BTreeMap<String, FolderSettings>,
     }
-    sources.0.iter().find_map(|(path, bytes)| {
+    sources.0.iter().filter_map(|(path, bytes)| {
         serde_yaml::from_slice::<FragmentRoutes>(bytes)
             .err()
             .map(|source| ConfigError::Decode {
@@ -1947,7 +1937,7 @@ pub(crate) fn merged_mapping(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     match refusal {
         Some(refusal) => Err(refusal.into()),
         None => Ok(merged),
@@ -2490,7 +2480,7 @@ fn resolve_with_service(
         let slack = connection.service() == ChatTransportKind::Slack;
         let trigger = sources
             .get("trigger")
-            .filter(|_| folders::covers_slack_channel(&path))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::Channel))
             .and_then(|owner| triggers.get(owner))
             .cloned();
         let resolved = Arc::new(resolve_liveness(connection.service(), route.indicators));
@@ -2545,7 +2535,7 @@ fn resolve_with_service(
         };
         let thread_models = route
             .menu
-            .filter(|_| slack && path.holds(ConversationKind::DirectMessage))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::DirectMessage))
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             tool_output,
@@ -3002,7 +2992,7 @@ pub enum ConfigError {
     #[error("gateway projection is not a trusted read-only source: {path}")]
     InsecureProjection { path: PathBuf },
     #[error(
-        "gateway configuration must be single-link, owned by the daemon UID, and not group/world writable: {path}"
+        "gateway configuration must be single-link, owned by a trusted UID, and not group/world writable: {path}"
     )]
     InsecureFile {
         path: PathBuf,

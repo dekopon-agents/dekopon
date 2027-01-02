@@ -76,8 +76,14 @@ async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message()
     let ts = "1700000000.000001";
     let mut event = channel_message("u9xyz", ts, None, "<@u0botbot> hello");
     event["channel_type"] = json!("mpim");
+    let edit = json!({
+        "type": "message", "subtype": "message_changed", "hidden": true,
+        "channel": event["channel"], "channel_type": "mpim", "ts": "1700000000.000009",
+        "message": {"type": "message", "user": event["user"], "ts": ts, "text": "edited"},
+    });
     let socket = spawn_socket_mock(vec![
         events_envelope("envelope-1", event),
+        events_envelope("edit", edit),
         events_envelope(
             "envelope-2",
             app_mention("u9xyz", ts, None, "<@u0botbot> hello"),
@@ -107,20 +113,71 @@ async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message()
             .iter()
             .filter(|span| span.name == "transport.receive")
             .collect();
-        assert_eq!(receipts.len(), 3);
-        assert_eq!(
-            receipts[0].span_context.trace_id(),
-            receipts[1].span_context.trace_id()
-        );
-        assert_ne!(
-            receipts[0].span_context.trace_id(),
-            receipts[2].span_context.trace_id()
-        );
+        let [first, edit, duplicate, next] = receipts.as_slice() else {
+            panic!("expected four receipts, got {}", receipts.len());
+        };
+        let original = first.span_context.trace_id();
+        assert_ne!(edit.span_context.trace_id(), original);
+        assert_eq!(duplicate.span_context.trace_id(), original);
+        assert_ne!(next.span_context.trace_id(), original);
+        assert_ne!(edit.span_context.trace_id(), next.span_context.trace_id());
         for receipt in receipts {
             assert!(receipt.attributes.iter().any(|attr| attr.key.as_str() == "subject" && attr.value.to_string() == subject));
         }
     }
     provider.shutdown().unwrap();
+}
+
+#[test]
+fn an_ignored_slack_edit_leaves_the_original_trace_for_one_late_forward() {
+    let spans = Messages::of(traced(async {
+        let permalink = "<https://example.slack.com/archives/d0123abc/p1700000000000100>";
+        let forward = unfurled_forward(permalink);
+        let mut edit = forward.clone();
+        edit["message"]["attachments"] = json!([]);
+        edit["message"]["text"] = json!("edited");
+        let socket = spawn_socket_mock(vec![
+            events_envelope(
+                "original",
+                direct_message("u9xyz", "1700000000.000001", permalink),
+            ),
+            events_envelope("edit", edit),
+            events_envelope("forward", forward.clone()),
+            events_envelope("repeat", forward),
+            events_envelope("next", direct_message("u9xyz", "1700000000.000002", "next")),
+        ]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url]));
+        let mut transport = slack(&http.base);
+        transport.connect().await.unwrap();
+        let original = next_message(&mut transport).await;
+        assert!(original.assets.is_empty());
+        assert!(!original.text.contains("[quoted Slack forward"));
+        let TransportEvent::LateForward(late) =
+            tokio::time::timeout(Duration::from_secs(5), transport.next())
+                .await
+                .expect("the forward arrives")
+                .expect("a routable event")
+        else {
+            panic!("expected a late forward");
+        };
+        assert_eq!(late.message_id, original.message_id);
+        assert_eq!(late.subject, original.subject);
+        assert_eq!(late.conversation, original.conversation);
+        assert_eq!(late.reply, original.reply);
+        assert_eq!(late.liveness, original.liveness);
+        assert!(late.text.contains("the original answer"));
+        assert_eq!(late.assets.len(), 1);
+        assert_eq!(late.assets[0].name, "scene.png");
+        assert_eq!(next_message(&mut transport).await.text, "next");
+    }));
+    let receipts = spans.named("transport.receive");
+    let [original, edit, forward, _, next] = receipts.as_slice() else {
+        panic!("expected five receipts, got {}", receipts.len());
+    };
+    let trace = original.span_context.trace_id();
+    assert_ne!(edit.span_context.trace_id(), trace);
+    assert_eq!(forward.span_context.trace_id(), trace);
+    assert_ne!(next.span_context.trace_id(), trace);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -31,6 +31,12 @@ pub(super) struct Replay {
     pub(super) audience: Audience,
 }
 
+pub(super) fn record_history(turns: usize, bytes: u64) {
+    let span = tracing::Span::current();
+    span.record("conversation.turns", turns);
+    span.record("conversation.bytes", bytes);
+}
+
 pub(super) struct ModelChoice {
     pub(super) config: crate::routes::MountedModel,
     pub(super) start: usize,
@@ -308,9 +314,9 @@ pub(super) async fn recall<'a>(
             AssetAccess::one_shot(key.clone(), GrantDigest::of(&who.granted).hex()),
         ),
     };
-    let span = tracing::Span::current();
-    span.record("conversation.turns", seeded.turns());
-    span.record("conversation.bytes", seeded.bytes());
+    if let Window::Owned(history) = &seeded {
+        record_history(history.len(), history.bytes() as u64);
+    }
     tracing::info!(
         name: "gateway.turn.cache_key",
         target: "dekopon_gatewayd::audit",

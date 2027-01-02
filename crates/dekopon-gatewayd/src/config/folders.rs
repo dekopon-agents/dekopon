@@ -288,9 +288,8 @@ pub(crate) fn inherit(
     )
 }
 
-pub(super) fn covers_slack_channel(path: &FolderPath) -> bool {
-    matches!(path.service(), None | Some(ChatTransportKind::Slack))
-        && path.holds(ConversationKind::Channel)
+pub(super) fn covers_slack(path: &FolderPath, kind: ConversationKind) -> bool {
+    matches!(path.service(), None | Some(ChatTransportKind::Slack)) && path.holds(kind)
 }
 
 pub(super) fn review(
@@ -301,7 +300,18 @@ pub(super) fn review(
     warnings: &mut BTreeSet<FolderWarning>,
 ) -> Option<super::MessageTrigger> {
     let service = path.service();
+    let unused = |key, because| FolderWarning::Unused {
+        folder: path.clone(),
+        key,
+        because,
+    };
     if let Some(menu) = &mut written.menu {
+        if !menu.is_empty() && !covers_slack(path, ConversationKind::DirectMessage) {
+            warnings.insert(unused(
+                "menu",
+                "only threads in one-to-one Slack DMs offer the model picker",
+            ));
+        }
         menu.sort_unstable();
         menu.dedup_by(|model, previous| {
             if model != previous {
@@ -325,11 +335,6 @@ pub(super) fn review(
             );
         }
     }
-    let unused = |key, because| FolderWarning::Unused {
-        folder: path.clone(),
-        key,
-        because,
-    };
     if written.id.is_some() && !matches!(path, FolderPath::Chat(..)) {
         warnings.insert(unused("id", "only a single chat has an id"));
     }
@@ -409,7 +414,7 @@ pub(super) fn review(
         .build()
     {
         Ok(pattern) => {
-            if !covers_slack_channel(path) {
+            if !covers_slack(path, ConversationKind::Channel) {
                 warnings.insert(unused(
                     "trigger",
                     "only top-level Slack channel posts can trigger a turn",

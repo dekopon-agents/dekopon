@@ -320,6 +320,8 @@ pub(crate) struct PendingDelivery {
     pub(crate) owed: Owed,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) due: Option<CameDue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_due_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

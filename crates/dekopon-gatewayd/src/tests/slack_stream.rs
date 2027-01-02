@@ -12,6 +12,7 @@ use crate::{
         note_event,
     },
     session::SessionCancellation,
+    transport::slack::notification_length,
 };
 use dekopon_agent::{
     CancelSource, CancelVia, ProgressEvent, ProgressNote, ProgressSink as _, StepOutcome,
@@ -255,10 +256,23 @@ async fn an_answer_appears_as_it_is_written_and_ends_as_the_same_answer_sent_who
         assert!(!piece.starts_with(' '), "{piece:?}");
     }
     assert_whole_and_once(&slack, &answer).await;
+    assert_eq!(slack.of("chat.update")[0]["text"], answer);
 }
 
 fn repeated(text: &str, chars: usize) -> String {
     text.chars().cycle().take(chars).collect()
+}
+
+fn assert_shortened_preview(update: &Value, answer: &str) {
+    let shown = update["text"].as_str().unwrap();
+    let prefix = shown
+        .strip_suffix("\n\nPreview shortened. See the message blocks for the full text.")
+        .expect("a shortened preview points to the full text");
+    assert!(
+        !prefix.is_empty() && answer.starts_with(prefix),
+        "{prefix:?}"
+    );
+    assert!(notification_length(shown) <= 3_000);
 }
 
 #[tokio::test]
@@ -278,8 +292,8 @@ async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_pla
         assert!(slack.of("chat.delete").is_empty());
         assert!(slack.of("chat.postMessage").is_empty());
         let end = slack.of("chat.update").remove(0);
-        let shown = end["text"].as_str().unwrap();
-        assert!(!shown.is_empty() && answer.starts_with(shown), "{shown:?}");
+        assert_eq!(end["blocks"][0]["text"], answer);
+        assert_shortened_preview(&end, &answer);
     }
 }
 
@@ -306,22 +320,36 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
         .edit(&posted, &line)
         .await
         .expect("the live line is taken");
-    driver
-        .slack()
-        .expect("a Slack driver")
-        .act_on_message(
-            &crate::transport::slack::PostContext::reply(thread),
-            dekopon_agent::attachment::MessageAction::Edit {
-                ts: &posted.id,
-                text: &text,
-            },
-        )
-        .await
-        .expect("the agent's own edit is taken");
+    let context = crate::transport::slack::PostContext::reply(thread);
+    let at_limit = "✅".repeat(50);
+    assert_eq!(notification_length(&at_limit), 3_000);
+    let over_limit = format!("{at_limit}x");
+    let answers = [&text, &at_limit, &over_limit];
+    for answer in answers {
+        driver
+            .slack()
+            .expect("a Slack driver")
+            .act_on_message(
+                &context,
+                dekopon_agent::attachment::MessageAction::Edit {
+                    ts: &posted.id,
+                    text: answer,
+                },
+            )
+            .await
+            .expect("the agent's own edit is taken");
+    }
     let edits = slack.of("chat.update");
-    assert_eq!(edits.len(), 2);
-    for edit in edits {
-        assert_eq!(edit["blocks"][0]["text"], text);
+    assert_eq!(edits.len(), 1 + answers.len());
+    assert_eq!(edits[0]["blocks"][0]["text"], text);
+    assert!(text.starts_with(edits[0]["text"].as_str().unwrap()));
+    for (edit, answer) in edits[1..].iter().zip(answers) {
+        assert_eq!(edit["blocks"][0]["text"], *answer);
+        if notification_length(answer) <= 3_000 {
+            assert_eq!(edit["text"], *answer);
+        } else {
+            assert_shortened_preview(edit, answer);
+        }
     }
 }
 
@@ -1177,6 +1205,9 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
             .answer(&text)
             .await;
         let mut shown = slack.thread();
+        if case == Case::SeveralMessages {
+            assert_shortened_preview(&slack.of("chat.update")[0], &text);
+        }
         if case == Case::EditRefused {
             let left = shown.remove(0);
             assert!(text.starts_with(left["text"].as_str().unwrap()));
@@ -2036,7 +2067,11 @@ async fn the_card_and_the_streamed_answer_below_it_both_show() {
     turn.answer(&answer).await;
     let thread = slack.thread();
     assert_eq!(thread.len(), 2, "{thread:?}");
-    assert_eq!(plan_rows(&thread[0]), 3);
+    assert_eq!(plan_rows(&thread[0]), 1);
+    assert_eq!(
+        thread[0]["blocks"][0]["tasks"][0]["title"],
+        "Step 3 is working on it"
+    );
     for task in thread[0]["blocks"][0]["tasks"].as_array().unwrap() {
         assert_eq!(task["status"], "complete");
     }
@@ -2231,88 +2266,124 @@ async fn only_a_turn_somebody_addressed_streams() {
     }
 }
 
-fn serve_models(
-    slack: &ScriptedSlack,
-    line: String,
+enum Interruption {
+    ShortBody,
+    CleanEof,
+    CleanEofAfterStart,
+}
+
+async fn stream_turn(
+    interruption: Interruption,
+    line: &str,
     drops: usize,
-    answer: String,
-) -> (String, Arc<Mutex<Vec<Value>>>) {
+    answer: &str,
+    calls: &[&str],
+) -> ScriptedSlack {
     use tokio::io::AsyncWriteExt as _;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let slack = taken();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let (calls, shown) = (Arc::clone(&asked), Arc::clone(&slack.calls));
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+    let mut settings = streaming_settings(&base);
+    settings["models"]["second"]["stream"] = json!(true);
+    let mut route = chain(settings);
+    route.indicators = streaming_route().indicators;
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let runner = runner_with(
+        broker,
+        Arc::new(crate::session::ConfiguredModels::default()),
+        4,
+    );
+    let driver = crate::tests::slack(&slack.base).driver();
+    let mut asked = Vec::new();
+    let serve = async {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
             let (_, _, body) = read_http_request_parts(&mut stream).await.unwrap();
             let request: Value = serde_json::from_str(&body).unwrap();
-            let call = {
-                let mut calls = calls.lock();
-                calls.push(request["model"].clone());
-                calls.len()
-            };
-            if call <= drops {
-                let broken = dropped_after(&answer_events(&line));
-                stream.write_all(&broken).await.unwrap();
+            asked.push(request["model"].clone());
+            let interrupted = asked.len() <= drops;
+            let events = answer_events(if interrupted { line } else { answer });
+            if interrupted && let Interruption::ShortBody = interruption {
+                stream.write_all(&dropped_after(&events)).await.unwrap();
                 continue;
             }
             let head =
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-            let text = format!("{head}{}", answer_events(&answer));
-            stream.write_all(text.as_bytes()).await.unwrap();
-            let opened = || {
-                let calls = shown.lock();
-                calls.iter().any(|(method, _)| method == "chat.startStream")
-            };
-            while !opened() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(events.as_bytes()).await.unwrap();
+            if interrupted && let Interruption::CleanEof = interruption {
+                continue;
             }
-            let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
-            let end = format!("data: {end}\n\ndata: [DONE]\n\n");
-            stream.write_all(end.as_bytes()).await.unwrap();
+            slack.reached("chat.startStream", 1).await;
+            if !interrupted {
+                let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+                let end = format!("data: {end}\n\ndata: [DONE]\n\n");
+                stream.write_all(end.as_bytes()).await.unwrap();
+            }
         }
-    });
-    (base, asked)
+    };
+    tokio::select! {
+        () = serve => unreachable!(),
+        () = turn(&runner, &route, asked_in_a_thread(), driver) => {}
+    }
+    assert_eq!(asked, calls);
+    assert_eq!(slack.thread().len(), 1, "{:?}", slack.thread());
+    slack
+}
+
+const SHORT_LINE: &str = "I will check all the tests now";
+const LOST_CONNECTION: &str = "Stopped: I lost the connection to the model mid-answer. Not your fault. Try again. Anything I already did was not undone.";
+
+#[tokio::test]
+async fn missing_terminal_keeps_the_visible_answer_and_explains_the_stop() {
+    let line = format!("{}.", words("w", 50));
+    assert_eq!(line.chars().count(), 250);
+    let slack = stream_turn(Interruption::CleanEofAfterStart, &line, 1, "", &["first"]).await;
+    assert_eq!(slack.of("chat.startStream").len(), 1);
+    assert_stopped_once(&slack, &format!("{line}\n\n{LOST_CONNECTION}"));
+}
+
+#[tokio::test]
+async fn missing_terminal_before_visibility_only_reports_the_final_outcome() {
+    assert_eq!(SHORT_LINE.chars().count(), 30);
+    let answer = words("w", 60);
+    for (drops, calls, expected) in [
+        (
+            3,
+            &["first", "first", "first", "second"][..],
+            answer.as_str(),
+        ),
+        (
+            6,
+            &["first", "first", "first", "second", "second", "second"],
+            LOST_CONNECTION,
+        ),
+    ] {
+        let slack = stream_turn(Interruption::CleanEof, SHORT_LINE, drops, &answer, calls).await;
+        assert_eq!(
+            slack.of("chat.startStream").len(),
+            usize::from(drops < calls.len())
+        );
+        let thread = slack.thread();
+        assert_eq!(thread[0]["text"], expected);
+        assert_eq!(thread[0]["blocks"][0]["text"], expected);
+    }
 }
 
 #[tokio::test]
 async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows() {
     let answer = words("w", 60);
-    let line = "I will check all the tests now";
-    assert_eq!(line.chars().count(), 30);
     let longest_unseen = "\u{e9}".repeat(199);
     for (line, drops, calls) in [
-        (line, 1, &["first", "first"][..]),
-        (line, 3, &["first", "first", "first", "second"]),
+        (SHORT_LINE, 1, &["first", "first"][..]),
+        (SHORT_LINE, 3, &["first", "first", "first", "second"]),
         (&longest_unseen, 3, &["first", "first", "first", "second"]),
         (&"\u{e9}".repeat(200), 1, &["first"]),
         (&words("w", 50), 1, &["first"]),
     ] {
-        let slack = taken();
-        let (base, asked) = serve_models(&slack, line.to_owned(), drops, answer.clone());
-        let mut settings = streaming_settings(&base);
-        settings["models"]["second"]["stream"] = json!(true);
-        let mut route = chain(settings);
-        route.indicators = streaming_route().indicators;
-        let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let driver = crate::tests::slack(&slack.base).driver();
-        turn(
-            &runner_with(
-                broker,
-                Arc::new(crate::session::ConfiguredModels::default()),
-                4,
-            ),
-            &route,
-            asked_in_a_thread(),
-            driver,
-        )
-        .await;
-        assert_eq!(*asked.lock(), calls);
+        let slack = stream_turn(Interruption::ShortBody, line, drops, &answer, calls).await;
         let thread = slack.thread();
-        assert_eq!(thread.len(), 1, "{thread:?}");
         if calls.len() > drops {
             let starts = slack.of("chat.startStream");
             assert_eq!(starts.len(), 1, "{thread:?}");

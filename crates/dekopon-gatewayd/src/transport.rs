@@ -738,7 +738,7 @@ pub(crate) enum OwnerStop {
     },
     Message {
         received: tokio::time::Instant,
-        missed: Option<SystemTime>,
+        stopped_at: SystemTime,
         explicit_only: bool,
     },
 }
@@ -746,20 +746,20 @@ pub(crate) enum OwnerStop {
 impl OwnerStop {
     pub(crate) fn through_message(
         message: &InboundMessage,
-        missed: Option<SystemTime>,
+        stopped_at: SystemTime,
         explicit_only: bool,
     ) -> Self {
-        if missed.is_some()
-            && let Some(id) = message.discord_id()
-        {
-            Self::DiscordThrough {
-                at: message.received_at.into_std(),
-                id,
+        if let Some(id) = message.discord_id() {
+            let at = message.received_at.into_std();
+            if message.tracking.missed().is_some() {
+                Self::DiscordThrough { at, id }
+            } else {
+                Self::Through(at)
             }
         } else {
             Self::Message {
                 received: message.received_at,
-                missed,
+                stopped_at,
                 explicit_only,
             }
         }
@@ -773,9 +773,9 @@ impl OwnerStop {
             }
             Self::Message {
                 received,
-                missed,
+                stopped_at,
                 explicit_only,
-            } => (!explicit_only || !followed) && asked.covered_by(received, missed),
+            } => (!explicit_only || !followed) && asked.covered_by(received, Some(stopped_at)),
         }
     }
 }

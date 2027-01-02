@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(github.event_name == 'pull_request' && '["dekopon-broker-host", "dekopon-broker", "dekopon-brokerd"]' || '["all"]') }}
+        package: ${{ fromJSON(github.event_name == 'pull_request' && '["host-and-broker", "dekopon-brokerd"]' || '["all"]') }}
         os: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Check out source
@@ -86,10 +86,20 @@ jobs:
               timed "$PACKAGE-docs" --doc
               exit "$status"
               ;;
-            *) timed "$PACKAGE" -p "$PACKAGE" ;;
+            host-and-broker)
+              status=0
+              for package in dekopon-broker-host dekopon-broker; do
+                timed "$package" -p "$package" || {
+                  status=$?
+                  echo "::error::Optimized tests failed for $package"
+                }
+              done
+              exit "$status"
+              ;;
+            *) echo "::error::Unknown optimized test selection $PACKAGE"; exit 1 ;;
           esac
       - name: Save optimized test timings
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

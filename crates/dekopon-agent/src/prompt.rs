@@ -709,6 +709,7 @@ pub struct ScriptNotes {
     pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
+    pub job_files: BTreeMap<JobId, String>,
     jobs: BTreeSet<JobId>,
     job_children: BTreeMap<JobId, BTreeSet<SubagentHandle>>,
     warned_about_calls: bool,
@@ -2337,7 +2338,7 @@ where
                     },
                 );
                 record.script_starts(call);
-                let records = memory_tools.as_ref().map(|memory| record.script_records(memory));
+                let records = memory_tools.as_ref().map(|memory| record.script_records(memory, &call.id));
                 let command = records.as_ref().map(crate::memory_tools::ScriptRecords::command);
                 let mut outcome = runtime.run_script_with_records(&script, arguments.participant.as_deref(), command);
                 let output_kind = records.map_or(crate::memory_tools::Output::Ordinary, |records| records.output());
@@ -2369,6 +2370,7 @@ where
                 let mut pending = None;
                 let mut suffix = String::new();
                 let mut recovery = None;
+                let mut job_files = BTreeMap::new();
                 if let Some(notes) = notes {
                     let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
                     let mut notes = notes.lock();
@@ -2376,6 +2378,7 @@ where
                     if stopped.is_err() {
                         recovery = notes.interrupted_jobs(&runs, limit);
                     }
+                    job_files = std::mem::take(&mut notes.job_files);
                     notes.jobs.clear();
                     notes.failures.collect(&mut outcome.failed_commands);
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
@@ -2409,6 +2412,9 @@ where
                 let start = text.len();
                 text.push_str(&suffix);
                 let end = text.len();
+                for (id, files) in job_files {
+                    text.push_str(&format!("\n[gateway: job {id}]{files}"));
+                }
                 if let Some(recovery) = recovery {
                     text.push_str(&recovery);
                 }
@@ -3581,36 +3587,39 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
-Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
-`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not \
-tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
+Run one sandboxed script. Pass JSON, for example \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`. Provider commands belong inside scripts. \
+`as`: participant handle (default asker), ignored on unmapped routes. Returns combined output, \
 then `[exit code: N]`. `[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them.
+
+Text alongside a call may appear as temporary progress. \
+Even after saving a note, include the complete answer and relevant sources in your final reply.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
 - Provider `--help` pages: below, or run `<word> --help`. \
 `cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
-- Files: an unquoted `chat-asset:N` word hands a command that file: \
-`asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
+- Files: bare `chat-asset:N` passes the file: \
+`asset cat chat-asset:3 | head`; quoted or embedded, it's text. \
 Name and type come from the list, contents only from a read that succeeded. \
-Text commands read workspace paths: `head -n 40 PATH`. \
-`wc -l < NAME` and `x=$(< NAME)` read a script buffer or spend one `fs.read` call and hold the file in memory. \
-`cat NAME |& grep error` pipes both output streams.
+Workspace files: `head PATH`. \
+`wc -l < NAME` and `x=$(< NAME)` read a script buffer or load the file into memory (one `fs.read`). \
+`|&` pipes stdout and stderr.
 - Sandbox: no processes, host files, environment variables, network or `cd`; \
 variables hold text, lists or tables.
 - Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
 loudly and by name: `eval`, `trap`, `exec`, `export`, backticks, subshells, `<(…)`, `{a,b}`, `[[ =~ ]]`, `for ((…))`, and `<<<` are errors.
-- As in bash, a pipe returns its last command's status; `set -o pipefail` and `PIPESTATUS` work. \
-Unlike bash: a pipeline reports stderr after streamed output; a syntax error on any line stops the whole script before it starts; \
+- As in bash, a pipe returns its last command's status; `set -o pipefail` and `PIPESTATUS` work; two pipeline stages can't reliably write one file. \
+Unlike bash: a pipeline reports stderr after streamed output; a syntax error anywhere stops the script before it starts; \
 `… | while read` keeps its variables; `xargs` makes one call for each word and none for empty input; \
-file names aren't expanded (`*.md`); `sort < f > f` keeps f's text; there is no `timeout`; long output is cut, and a notice says so.
+file names aren't expanded (`*.md`); `sort < f > f` keeps f's text; there is no `timeout`; long output is cut, with a notice.
 - Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 command or input redirection failed; 2 parse, usage, refused construct or exhausted \
 budget; 5 the outcome is uncertain, so running it again may do it twice; 75 a temporary shortage, read the message before running it again; \
 124 means a deadline, or that `xargs` stopped because a call exited 255; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `nl`, `tr`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `command`, `type`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
-Every builtin answers `--help`; there is no separate `help` builtin.
+Every builtin answers `--help`; `help` isn't one.
 - Variables and `> NAME` files last one script.";
 
 const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`. \
@@ -3628,7 +3637,7 @@ pub enum PromptError {
     Model(#[from] InferenceError),
     #[error("model requested unknown or unavailable tool {0:?}")]
     UnknownTool(String),
-    #[error("model returned {actual} tool calls in one turn; the maximum is {maximum}")]
+    #[error("model returned {actual} tool calls in one step; the maximum is {maximum}")]
     TooManyToolCalls { actual: usize, maximum: usize },
     #[error("model returned an empty tool-call ID")]
     EmptyToolCallId,
@@ -3675,7 +3684,10 @@ pub enum PromptError {
     EmptyAnswer,
     #[error("{0}")]
     OutOfTokens(dekopon_model_token_governor::Refusal),
-    #[error("model did not produce a final answer within {maximum} turns")]
+    #[error(
+        "model did not produce a final answer within {maximum} step{}",
+        if *maximum == 1 { "" } else { "s" }
+    )]
     MaxSteps { maximum: u32 },
     #[error("model did not produce a final answer within {} seconds", allowed.as_secs())]
     OutOfTime { allowed: Duration },

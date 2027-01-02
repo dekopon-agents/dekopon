@@ -105,7 +105,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   release_check:
-    concurrency: &release-slot
+    concurrency:
       group: ci-${{ github.event_name == 'push' && 'main-shard-1' || format('{0}-release', github.run_id) }}
       queue: max
     name: check release CLIs
@@ -121,108 +121,6 @@ jobs:
         run: cargo check --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 
   # Missing classifier output is not false, so classification failures fall back to full CI.
-  examples:
-    concurrency: *release-slot
-    name: provider examples
-    timeout-minutes: 15
-    needs: changes
-    if: &rust-check ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
-    runs-on: ubuntu-24.04
-    env: *quality-env
-    steps:
-      - *checkout
-      - *install-rust
-      - *configure-sccache
-      - *restore-registry
-      - name: Format, lint, and test Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example-native
-        run: |
-          manifest=examples/providers/Cargo.toml
-          cargo fmt --all --manifest-path "$manifest" -- --check
-          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
-          python3 scripts/shard-tests.py cargo --group examples --output "$RUNNER_TEMP/times" \
-            cargo test --locked --workspace --manifest-path "$manifest"
-      - name: Install Rust provider target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Check Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example
-        run: |
-          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
-            --target wasm32-unknown-unknown
-      - name: Check guest host-interface bindings for Wasm
-        run: |
-          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
-      - name: Save test timings
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: timing-examples
-          path: ${{ runner.temp }}/times/*.json
-          overwrite: true
-          retention-days: 7
-
-  quality_checks:
-    concurrency: &checks-slot
-      group: ci-${{ github.event_name == 'push' && 'main-lint' || format('{0}-checks', github.run_id) }}
-      queue: max
-    name: quality checks (stable)
-    timeout-minutes: 15
-    needs: changes
-    if: *rust-check
-    runs-on: ubuntu-24.04
-    env: *quality-env
-    steps:
-      - *checkout
-      - *install-rust
-      - *configure-sccache
-      - *restore-registry
-      - name: Install cargo-machete
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: cargo-machete@0.9.2
-          fallback: none
-      - name: Detect unused dependencies
-        run: cargo machete
-      - name: Verify gateway excludes privileged broker machinery
-        shell: bash
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree --locked -p dekopon-gatewayd --edges normal --prefix none)
-          if grep -Eq '^dekopon-(broker|broker-host|brokerd|http-host|storage-host|policy|console|tui) v' <<<"$tree"; then
-            printf '%s\n' "$tree" >&2
-            exit 1
-          fi
-      - name: Verify broker excludes unprivileged orchestration
-        shell: bash
-        # dekopon-model and dekopon-model-auth are allowed: the broker renews ChatGPT logins with
-        # them, and a second copy of that code is a second way to revoke one.
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree --locked -p dekopon-brokerd --edges normal --prefix none)
-          if grep -Eq '^dekopon-(agent|shell|process|config|console|tui) v' <<<"$tree"; then
-            printf '%s\n' "$tree" >&2
-            exit 1
-          fi
-      - name: Test daemon dependency boundary gates
-        run: python3 .github/scripts/test_daemon_dependency_gates.py
-      - name: Check dekopon-telemetry without the exporter feature
-        run: |
-          cargo clippy --locked -p dekopon-telemetry --all-targets -- -D warnings
-          cargo check --locked -p dekopon-http-host -p dekopon-agent
-      - name: Check repository shell scripts
-        run: |
-          shellcheck \
-            ci/fetch-external-provider-components.sh \
-            examples/otel-traces/smoke-test.sh \
-            examples/providers/build-component.sh \
-            examples/providers/*/build.sh
-      - name: Build documentation
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --all-features --no-deps
-
   # rust-toolchain.toml pins the MSRV, so this is the MSRV check too.
   test_build:
     concurrency: &builder-slot
@@ -260,6 +158,7 @@ jobs:
           save-if: "false"
       - &test-fixtures
         name: Fetch released provider fixtures and build the gateway's two
+        id: fixtures
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Compile, inventory and package tests
         id: plan
@@ -328,7 +227,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [gateway, integration-0, integration-1, docs]
+        group: [gateway, integration-0, integration-1]
     env: *quality-env
     steps:
       - *checkout
@@ -338,13 +237,29 @@ jobs:
       - *test-cache
       - *test-fixtures
       - name: Run and record the selected workspace tests
+        id: group
         env: *fixture-env
         run: python3 scripts/shard-tests.py group --group "${{ matrix.group }}" --output "$RUNNER_TEMP/suite"
+      - name: Run documentation tests
+        if: ${{ !cancelled() && matrix.group == 'gateway' && steps.fixtures.outcome == 'success' }}
+        id: docs
+        env: *fixture-env
+        run: python3 scripts/shard-tests.py group --group docs --output "$RUNNER_TEMP/docs"
       - name: Upload group receipt
+        if: ${{ !cancelled() && steps.group.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-${{ github.run_id }}-group-${{ matrix.group }}
           path: ${{ runner.temp }}/suite/group-${{ matrix.group }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - name: Upload documentation receipt
+        if: ${{ !cancelled() && steps.docs.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-${{ github.run_id }}-group-docs
+          path: ${{ runner.temp }}/docs/group-docs.json
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -509,9 +424,11 @@ jobs:
       runners: '["ubuntu-24.04-arm"]'
 
   quality:
-    concurrency: *checks-slot
+    concurrency: &checks-slot
+      group: ci-${{ github.event_name == 'push' && 'main-lint' || format('{0}-checks', github.run_id) }}
+      queue: max
     name: quality (stable)
-    needs: [changes, lint, release_check, examples, quality_checks, test, arm64_components, wasmtime_optimization, chart]
+    needs: [changes, lint, release_check, package, test, arm64_components, wasmtime_optimization, cli-smoke]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -519,13 +436,12 @@ jobs:
         shell: bash
         env:
           RELEASE_RESULT: ${{ needs.release_check.result }}
-          EXAMPLES_RESULT: ${{ needs.examples.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
           RUN_CHART: ${{ needs.changes.outputs.run_chart }}
-          CHART_RESULT: ${{ needs.chart.result }}
+          CHART_RESULT: ${{ needs.cli-smoke.result }}
           OPTIMIZED_RESULT: ${{ needs.wasmtime_optimization.result }}
-          CHECKS_RESULT: ${{ needs.quality_checks.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
           TESTS_RESULT: ${{ needs.test.result }}
           ARM64_RESULT: ${{ needs.arm64_components.result }}
         run: |
@@ -536,8 +452,7 @@ jobs:
             exit 0
           fi
           if [ "$RUN_RUST" != false ]; then
-            test "$EXAMPLES_RESULT" = success
-            test "$CHECKS_RESULT" = success
+            test "$PACKAGE_RESULT" = success
             test "$TESTS_RESULT" = success
             test "$ARM64_RESULT" = success
             if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
@@ -549,11 +464,11 @@ jobs:
           fi
 
   otel-e2e:
-    concurrency: &chart-slot
+    concurrency:
       group: ci-${{ github.event_name == 'push' && 'main-shard-2' || format('{0}-chart', github.run_id) }}
       queue: max
     name: OTLP OpenObserve smoke test
-    needs: [changes, chart_checks]
+    needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_otel != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -603,43 +518,29 @@ jobs:
   package:
     concurrency: *checks-slot
     name: package crates
-    needs: [changes, quality_checks]
+    needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
+    env:
+      SCCACHE_BASEDIRS: ${{ github.workspace }}
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: READ_ONLY
+      SCCACHE_GHA_VERSION: dekopon-v1
     steps:
       - name: Check out source
+        id: source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test CI path classification
-        run: python3 .github/scripts/test_classify_ci_changes.py
-      - name: Test changelog validation
-        run: python3 .github/scripts/test_verify_changelog.py
-      - name: Test the optimized lock writer
-        run: python3 -B .github/scripts/test_optimized_lock.py
-      - name: Test release prep
-        run: |
-          python3 -B .github/scripts/test_release_prep.py
-          shellcheck scripts/release-prep.sh
-      - name: Test release metadata validation
-        run: python3 .github/scripts/test_verify_release_metadata.py
-      - name: Test crates.io credential checks
-        run: python3 .github/scripts/test_publish_credential.py
-      - name: Test crates.io publication
-        run: python3 .github/scripts/test_publish_crates.py
-      - name: Test Homebrew formula rendering
-        run: python3 .github/scripts/test_render_homebrew_formula.py
-      - name: Test image variant staging
-        run: python3 .github/scripts/test_stage_image_context.py
-      - name: Test workspace sharding and timing reports
-        run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
-      - name: Check package shell scripts
-        run: shellcheck scripts/timed-rustdoc.sh .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
       - name: Install Rust
+        id: rust
         run: rustup toolchain install
-      # Package verification recompiles unpacked sources under target/package, so its paths do not
-      # match the main-workspace compiler cache. Avoid hashing thousands of guaranteed misses.
+      - name: Configure compiler cache
+        if: ${{ needs.changes.outputs.run_rust != 'false' }}
+        id: cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.17.0
       - name: Restore Cargo registry
-        if: ${{ needs.changes.outputs.run_build != 'false' }}
-        id: cargo-cache
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_build != 'false') }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -649,7 +550,140 @@ jobs:
           key: cargo-registry-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-registry-v1-${{ runner.os }}-
+      - name: Install cargo-machete
+        if: &rust-check ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' && steps.rust.outcome == 'success' }}
+        id: machete
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-machete@0.9.2
+          fallback: none
+      - name: Detect unused dependencies
+        if: ${{ !cancelled() && steps.machete.outcome == 'success' }}
+        run: cargo machete
+      - name: Verify gateway excludes privileged broker machinery
+        if: *rust-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree --locked -p dekopon-gatewayd --edges normal --prefix none)
+          if grep -Eq '^dekopon-(broker|broker-host|brokerd|http-host|storage-host|policy|console|tui) v' <<<"$tree"; then
+            printf '%s\n' "$tree" >&2
+            exit 1
+          fi
+      - name: Verify broker excludes unprivileged orchestration
+        if: *rust-check
+        shell: bash
+        # dekopon-model and dekopon-model-auth are allowed: the broker renews ChatGPT logins with
+        # them, and a second copy of that code is a second way to revoke one.
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree --locked -p dekopon-brokerd --edges normal --prefix none)
+          if grep -Eq '^dekopon-(agent|shell|process|config|console|tui) v' <<<"$tree"; then
+            printf '%s\n' "$tree" >&2
+            exit 1
+          fi
+      - name: Test daemon dependency boundary gates
+        if: *rust-check
+        run: python3 .github/scripts/test_daemon_dependency_gates.py
+      - name: Check dekopon-telemetry without the exporter feature
+        if: &cached-check ${{ !cancelled() && needs.changes.outputs.run_rust != 'false' && steps.cache.outcome == 'success' }}
+        env: &cached-rust
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo clippy --locked -p dekopon-telemetry --all-targets -- -D warnings
+          cargo check --locked -p dekopon-http-host -p dekopon-agent
+      - name: Check repository shell scripts
+        if: *rust-check
+        run: |
+          shellcheck \
+            ci/fetch-external-provider-components.sh \
+            examples/otel-traces/smoke-test.sh \
+            examples/providers/build-component.sh \
+            examples/providers/*/build.sh
+      - name: Build documentation
+        if: *cached-check
+        env:
+          RUSTC_WRAPPER: sccache
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps
+      - name: Format, lint, and test Rust provider examples
+        if: *cached-check
+        id: examples
+        env:
+          RUSTC_WRAPPER: sccache
+          CARGO_TARGET_DIR: target/provider-example-native
+        run: |
+          manifest=examples/providers/Cargo.toml
+          cargo fmt --all --manifest-path "$manifest" -- --check
+          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
+          python3 scripts/shard-tests.py cargo --group examples --output "$RUNNER_TEMP/times" \
+            cargo test --locked --workspace --manifest-path "$manifest"
+      - name: Install Rust provider target
+        if: *rust-check
+        id: wasm
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check Rust provider examples
+        if: &wasm-check ${{ !cancelled() && steps.wasm.outcome == 'success' && steps.cache.outcome == 'success' }}
+        env:
+          RUSTC_WRAPPER: sccache
+          CARGO_TARGET_DIR: target/provider-example
+        run: |
+          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
+            --target wasm32-unknown-unknown
+      - name: Check guest host-interface bindings for Wasm
+        if: *wasm-check
+        env: *cached-rust
+        run: |
+          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
+      - name: Save test timings
+        if: ${{ !cancelled() && steps.examples.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-examples
+          path: ${{ runner.temp }}/times/*.json
+          overwrite: true
+          retention-days: 7
+      - name: Test CI path classification
+        if: &package-check ${{ !cancelled() && steps.source.outcome == 'success' }}
+        run: python3 .github/scripts/test_classify_ci_changes.py
+      - name: Test changelog validation
+        if: *package-check
+        run: python3 .github/scripts/test_verify_changelog.py
+      - name: Test the optimized lock writer
+        if: *package-check
+        run: python3 -B .github/scripts/test_optimized_lock.py
+      - name: Test release prep
+        if: *package-check
+        run: |
+          python3 -B .github/scripts/test_release_prep.py
+          shellcheck scripts/release-prep.sh
+      - name: Test release metadata validation
+        if: *package-check
+        run: python3 .github/scripts/test_verify_release_metadata.py
+      - name: Test crates.io credential checks
+        if: *package-check
+        run: python3 .github/scripts/test_publish_credential.py
+      - name: Test crates.io publication
+        if: *package-check
+        run: python3 .github/scripts/test_publish_crates.py
+      - name: Test Homebrew formula rendering
+        if: *package-check
+        run: python3 .github/scripts/test_render_homebrew_formula.py
+      - name: Test image variant staging
+        if: *package-check
+        run: python3 .github/scripts/test_stage_image_context.py
+      - name: Test published platforms
+        if: *package-check
+        run: python3 -B .github/scripts/test_published_platforms.py
+      - name: Test workspace sharding and timing reports
+        if: &with-rust ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
+      - name: Check package shell scripts
+        if: *package-check
+        run: shellcheck scripts/timed-rustdoc.sh .github/scripts/prepare-package-cache.sh ci/stage-image-context.sh
       - name: Verify release metadata
+        if: *with-rust
         shell: bash
         run: |
           set -euo pipefail
@@ -660,7 +694,8 @@ jobs:
             --changelog CHANGELOG.md
       # Contents and metadata only: release.yml's verify-crates job compiles the archives.
       - name: Package every publishable crate
-        if: ${{ needs.changes.outputs.run_build != 'false' }}
+        if: ${{ !cancelled() && needs.changes.outputs.run_build != 'false' && steps.rust.outcome == 'success' }}
+        id: archives
         shell: bash
         run: |
           set -euo pipefail
@@ -671,14 +706,12 @@ jobs:
           done
           cargo package --locked --no-verify "${args[@]}"
       - name: Test package-cache cleanup
-        if: ${{ needs.changes.outputs.run_build != 'false' }}
+        if: ${{ !cancelled() && needs.changes.outputs.run_build != 'false' && steps.archives.outcome == 'success' }}
         run: .github/scripts/prepare-package-cache.sh
 
   cli-smoke:
     concurrency: *cli-slot
     name: CLI smoke tests
-    outputs:
-      broker: ${{ steps.broker.outputs.artifact-id }}
     needs: changes
     if: ${{ !cancelled() && github.event_name != 'merge_group' && (needs.changes.outputs.run_rust != 'false' || needs.changes.outputs.run_chart != 'false') }}
     runs-on: ubuntu-24.04
@@ -691,6 +724,9 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
+        with:
+          fetch-depth: ${{ needs.changes.outputs.run_chart != 'false' && '0' || '1' }}
       - name: Install Rust
         run: rustup toolchain install
       - name: Configure compiler cache
@@ -709,18 +745,10 @@ jobs:
           restore-keys: |
             cargo-registry-v1-${{ runner.os }}-
       - name: Build CLIs
+        id: build
         run: cargo build --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
-      - name: Upload the broker for the chart check
-        if: needs.changes.outputs.run_chart != 'false'
-        id: broker
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dekopon-brokerd-linux-amd64-${{ github.run_attempt }}
-          path: target/debug/dekopon-brokerd
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
       - name: Exercise generated help and example commands
+        if: &cli-check ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -734,6 +762,7 @@ jobs:
           DEKOPON_CHATGPT_AUTH_FILE="$RUNNER_TEMP/dekopon-chatgpt-test-auth.json" \
             "$gateway" auth chatgpt status >/dev/null
       - name: Verify credential export emits an applicable Secret
+        if: *cli-check
         shell: bash
         run: |
           set -euo pipefail
@@ -755,6 +784,7 @@ jobs:
           set -e
           test "$status" -eq 1
       - name: Press a Slack question's buttons against both daemons
+        if: *cli-check
         shell: bash
         run: |
           set -euo pipefail
@@ -763,52 +793,14 @@ jobs:
           python="$RUNNER_TEMP/slack-questions-venv/bin/python"
           "$python" -m pip install --require-hashes --no-deps -r ci/slack-questions-requirements.txt
           "$python" -B ci/test_slack_questions.py
-
-  deny:
-    concurrency: *arm-slot
-    name: dependency policy
-    needs: [changes, arm64_components]
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_build != 'false' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check advisories, licenses, bans, and sources
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-        with:
-          command: check
-          arguments: --all-features
-      # cargo-deny matches no advisory to a git crate, so the forked Wasmtime is covered only while
-      # it has the stock lock's version.
-      - name: Check that the Wasmtime fork fits Cargo.lock
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install
-          python3 -B .github/scripts/optimized_lock.py
-          cp .cargo/wasmtime-optimization.lock Cargo.lock
-          if ! cargo --config .cargo/wasmtime-optimization.toml tree --locked >/dev/null; then
-            echo "::error::Cargo refused Cargo.lock with the Wasmtime fork. If Wasmtime moved, move the fork too: rebase it onto the version in Cargo.lock and set its rev in .cargo/wasmtime-optimization.toml."
-            exit 1
-          fi
-
-  chart_checks:
-    concurrency: *chart-slot
-    name: Render, package and install the chart
-    needs: changes
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_chart != 'false' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source and release tags
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - name: Show Helm version
+        if: &chart-check ${{ !cancelled() && needs.changes.outputs.run_chart != 'false' && steps.source.outcome == 'success' }}
         run: helm version
       - name: Check chart shell scripts
+        if: *chart-check
         run: shellcheck charts/dekopon/ci/verify-init-permissions.sh
       - name: Verify chart changelog
+        if: *chart-check
         shell: bash
         run: |
           set -euo pipefail
@@ -817,16 +809,23 @@ jobs:
             --changelog CHANGELOG.md \
             --entry "dekopon-chart-$version"
       - name: Lint the chart
+        if: *chart-check
         run: helm lint charts/dekopon
       - name: Render broker private files
+        if: *chart-check
         run: python3 charts/dekopon/ci/test-private-files.py
       - name: Verify live gateway source mounts and restart boundaries
+        if: *chart-check
         run: python3 charts/dekopon/ci/test-live-sources.py
       - name: Render runtime thread flags
+        if: *chart-check
         run: python3 charts/dekopon/ci/test-runtime-sizing.py
       - name: Render the provider sync hook
+        if: *chart-check
         run: python3 charts/dekopon/ci/test-provider-sync.py
       - name: Render with default and realistic values
+        if: *chart-check
+        id: render
         shell: bash
         run: |
           set -euo pipefail
@@ -957,6 +956,7 @@ jobs:
           grep -q "identities must map the broker's own UID 65532" "$RUNNER_TEMP/foreign-uid.err"
       # A guard that never fires isn't one: render what must be refused.
       - name: Prove the termination budget is refused when it is too short
+        if: *chart-check
         shell: bash
         run: |
           set -euo pipefail
@@ -991,6 +991,8 @@ jobs:
             -f charts/dekopon/ci/values-config-directory.yaml \
             --set drainBudget.assumedGatewayShutdownGraceMs=null
       - name: Fetch strict Kubernetes schemas
+        if: *chart-check
+        id: schemas
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: yannh/kubernetes-json-schema
@@ -999,6 +1001,7 @@ jobs:
           sparse-checkout: v${{ env.CHART_KUBERNETES_VERSION }}-standalone-strict
           persist-credentials: false
       - name: Validate rendered manifests against Kubernetes schemas
+        if: ${{ !cancelled() && steps.render.outcome == 'success' && steps.schemas.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1013,6 +1016,7 @@ jobs:
             -schema-location /schemas /manifests
       # .helmignore decides what ships, so prove the archive renders the same as the source.
       - name: Package the chart and prove the archive renders identically
+        if: *chart-check
         shell: bash
         run: |
           set -euo pipefail
@@ -1034,8 +1038,10 @@ jobs:
           grep -Fxq 'dekopon/README.md' "$RUNNER_TEMP/chart-contents.txt"
           grep -Fxq 'dekopon/values-pr-summarizer-linter.yaml' "$RUNNER_TEMP/chart-contents.txt"
       - name: Validate durable asset mounts and refusals
+        if: *chart-check
         run: python3 charts/dekopon/ci/test-assets.py
       - name: Install the chart in kind and wait for the default broker to become ready
+        if: *chart-check
         timeout-minutes: 10
         shell: bash
         run: |
@@ -1050,40 +1056,45 @@ jobs:
           kubectl get deployment dekopon -o json | jq -e '
             .status.availableReplicas == 1 and
             any(.spec.template.spec.containers[]; .name == "broker" and .readinessProbe != null)'
-
-  chart:
-    concurrency: *cli-slot
-    name: helm chart
-    needs: [changes, chart_checks, cli-smoke]
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_chart != 'false' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require independent chart checks and the CLI build
-        env:
-          CHECKS: ${{ needs.chart_checks.result }}
-          CLI: ${{ needs.cli-smoke.result }}
-          BROKER: ${{ needs.cli-smoke.outputs.broker }}
-        run: |
-          test "$CHECKS" = success
-          test "$CLI" = success
-          test -n "$BROKER"
-      - *checkout
-      - name: Download the broker this run built
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.cli-smoke.outputs.broker }}
-          path: ${{ runner.temp }}/broker
-          merge-multiple: true
       # The hook runs this pull request's own broker, because a release's image doesn't exist yet.
       - name: Prove the init container's output
+        if: ${{ !cancelled() && needs.changes.outputs.run_chart != 'false' && steps.build.outcome == 'success' }}
         run: |
-          chmod 0755 "$RUNNER_TEMP/broker/dekopon-brokerd"
-          PLATFORM=linux/amd64 BROKER_BINARY="$RUNNER_TEMP/broker/dekopon-brokerd" \
+          PLATFORM=linux/amd64 BROKER_BINARY=target/debug/dekopon-brokerd \
             charts/dekopon/ci/verify-init-permissions.sh
+
+  deny:
+    concurrency: *arm-slot
+    name: dependency policy
+    needs: [changes, arm64_components]
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_build != 'false' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --all-features
+      # cargo-deny matches no advisory to a git crate, so the forked Wasmtime is covered only while
+      # it has the stock lock's version.
+      - name: Check that the Wasmtime fork fits Cargo.lock
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          python3 -B .github/scripts/optimized_lock.py
+          cp .cargo/wasmtime-optimization.lock Cargo.lock
+          if ! cargo --config .cargo/wasmtime-optimization.toml tree --locked >/dev/null; then
+            echo "::error::Cargo refused Cargo.lock with the Wasmtime fork. If Wasmtime moved, move the fork too: rebase it onto the version in Cargo.lock and set its rev in .cargo/wasmtime-optimization.toml."
+            exit 1
+          fi
 
   timing:
     name: CI timing
-    needs: [changes, lint, release_check, examples, quality_checks, test_build, test_group, test_shard, test, arm64_components, wasmtime_optimization, otel-e2e, package, cli-smoke, deny, chart_checks, chart, quality]
+    needs: [changes, lint, release_check, test_build, test_group, test_shard, test, arm64_components, wasmtime_optimization, otel-e2e, package, cli-smoke, deny, quality]
     if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

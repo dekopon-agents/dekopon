@@ -436,7 +436,12 @@ fn a_last_step_decline_after_work_gets_one_more_chance_to_report_it() {
 
     let model = Model::new([work("one"), work("two"), declines()]);
     let (result, _) = run(&model, &RecordingRuntime::new(1), inputs());
-    assert!(matches!(result, Err(PromptError::MaxSteps { maximum: 2 })));
+    let error = result.unwrap_err();
+    assert!(matches!(error, PromptError::MaxSteps { maximum: 2 }));
+    assert_eq!(
+        error.to_string(),
+        "model did not produce a final answer within 2 steps"
+    );
 }
 
 #[test]

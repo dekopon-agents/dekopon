@@ -57,6 +57,9 @@ struct Cli {
     /// Strict owner-controlled broker YAML/JSON configuration.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// Read model mounts from the gateway settings file or directory. Without it Bedrock signing is disabled.
+    #[arg(long, global = true, value_name = "PATH")]
+    gateway_config: Option<PathBuf>,
     /// Private KEY=VALUE file loaded before serving; options and inherited variables win.
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
@@ -206,7 +209,7 @@ struct CheckArgs {
     #[arg(
         long,
         value_name = "PREVIOUS",
-        conflicts_with_all = ["materialized", "provider_set", "store"],
+        conflicts_with_all = ["materialized", "provider_set", "store", "gateway_config"],
         help = "Compare reload dispositions against a previous configuration. Report skipped managed-set validation when both local artifacts are absent. Exit 0 if no restart is needed, 3 if a restart is required, or 1 on load failure."
     )]
     diff: Option<PathBuf>,
@@ -508,7 +511,12 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     "error,dekopon_brokerd::registry=warn".to_owned(),
                 ),
             });
-            observed(install, execute_check(check), None).await
+            observed(
+                install,
+                execute_check(check, cli.gateway_config.as_deref()),
+                None,
+            )
+            .await
         }
         Some(Command::Secret { command }) => {
             let Some(config) = cli.config else {
@@ -578,7 +586,7 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
             }
             let deadline = dekopon_brokerd::ShutdownDeadline::default();
             // Inline, this future overflows a 2 MiB thread stack in a debug build, whatever the command.
-            let serving = Box::pin(execute_server(config, deadline.clone()));
+            let serving = Box::pin(execute_server(config, cli.gateway_config, deadline.clone()));
             let work = async {
                 if exporter.is_some() {
                     tokio::select! {
@@ -690,7 +698,8 @@ async fn probe(socket: &std::path::Path) -> Result<(), AppError> {
 
 #[cfg(unix)]
 async fn execute_server(
-    config: PathBuf,
+    broker: PathBuf,
+    gateway: Option<PathBuf>,
     deadline: dekopon_brokerd::ShutdownDeadline,
 ) -> Result<(), AppError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(AppError::Signal)?;
@@ -709,9 +718,13 @@ async fn execute_server(
             _ = terminate.recv() => {}
         }
     };
-    dekopon_brokerd::run(config, shutdown, deadline)
-        .await
-        .map_err(AppError::Broker)?;
+    dekopon_brokerd::run(
+        dekopon_brokerd::ConfigPaths { broker, gateway },
+        shutdown,
+        deadline,
+    )
+    .await
+    .map_err(AppError::Broker)?;
     Ok(())
 }
 
@@ -965,7 +978,10 @@ async fn execute_check_diff(
 }
 
 #[cfg(unix)]
-async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
+async fn execute_check(
+    check: CheckArgs,
+    gateway: Option<&std::path::Path>,
+) -> Result<(), AppError> {
     let providers = check
         .provider_set
         .zip(check.store)
@@ -985,7 +1001,9 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
     } else {
         dekopon_brokerd::CheckConfig::Shapes(&check.config)
     };
-    let report = dekopon_brokerd::check(config, providers, check.workflows.as_deref()).await;
+    let report =
+        dekopon_brokerd::check_with_gateway(config, providers, check.workflows.as_deref(), gateway)
+            .await;
     let output = CheckOutput {
         policy_digest: report.policy_digest,
         identity_digest: report.identity_digest,
@@ -1451,6 +1469,7 @@ mod tests {
             "dekopon-brokerd",
             "check",
             "broker.d",
+            "--gateway-config=gateway.d",
             "--provider-set",
             "providers.yaml",
             "--store",
@@ -1460,6 +1479,7 @@ mod tests {
         ])
         .expect("check parses");
         assert!(validate_cli(&cli).is_ok());
+        assert_eq!(cli.gateway_config.as_deref(), Some(Path::new("gateway.d")));
         let Some(Command::Check(check)) = cli.command else {
             panic!("check command");
         };

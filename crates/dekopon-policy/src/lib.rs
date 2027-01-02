@@ -62,6 +62,8 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
+mod model;
+pub use model::ModelPolicy;
 mod preview;
 pub use preview::ChatPartition;
 mod github;

@@ -409,7 +409,7 @@ fn an_empty_catalog_refuses_before_terminal_setup() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PtyBroker {
     child: std::process::Child,
-    _dir: tempfile::TempDir,
+    dir: TempDir,
     socket: std::path::PathBuf,
 }
 
@@ -490,30 +490,95 @@ fn pty_broker_fixture() -> PtyBroker {
         .as_bytes(),
     );
     let log = std::fs::File::create(dir.path().join("broker.log")).unwrap();
-    let mut child = Command::new(broker)
+    let child = Command::new(broker)
         .arg("--config")
         .arg(&config)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
         .unwrap();
-    for _ in 0..300 {
-        if socket.exists() {
-            return PtyBroker {
-                child,
-                _dir: dir,
-                socket,
-            };
+    wait_for_broker(child, dir, socket, 300)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_broker(
+    child: std::process::Child,
+    dir: TempDir,
+    socket: std::path::PathBuf,
+    polls: usize,
+) -> PtyBroker {
+    let mut broker = PtyBroker { child, dir, socket };
+    for _ in 0..polls {
+        if broker.socket.exists() {
+            return broker;
         }
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = broker.child.try_wait().unwrap() {
             panic!(
                 "broker startup {status}: {}",
-                std::fs::read_to_string(dir.path().join("broker.log")).unwrap()
+                std::fs::read_to_string(broker.dir.path().join("broker.log")).unwrap()
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("broker did not bind");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn broker_fixture_reaps_only_its_child_on_panic() {
+    use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+    use std::os::unix::net::UnixListener;
+
+    let mut unrelated = PtyBroker {
+        dir: tempfile::tempdir().unwrap(),
+        socket: Default::default(),
+        child: Command::new("sleep").arg("60").spawn().unwrap(),
+    };
+    for (script, bind, polls, expected) in [
+        ("exec sleep 60", false, 1, "broker did not bind"),
+        (
+            "echo startup-marker; exit 37",
+            false,
+            300,
+            "broker startup exit status: 37: startup-marker",
+        ),
+        ("exec sleep 60", true, 1, "check after bind"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("broker.sock");
+        let _listener = bind.then(|| UnixListener::bind(&socket).unwrap());
+        let log = std::fs::File::create(dir.path().join("broker.log")).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(log)
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&child);
+        let result = std::panic::catch_unwind(|| {
+            let mut broker = wait_for_broker(child, dir, socket, polls);
+            assert!(
+                broker.child.try_wait().unwrap().is_some(),
+                "check after bind"
+            );
+        });
+        let observed = waitpid(Some(pid), WaitOptions::NOHANG);
+        if let Ok(None) = observed {
+            kill_process(pid, Signal::KILL).unwrap();
+            waitpid(Some(pid), WaitOptions::empty()).unwrap();
+        }
+        let panic = result.unwrap_err();
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert_eq!(message.trim_end(), expected);
+        assert!(
+            matches!(observed, Err(rustix::io::Errno::CHILD)),
+            "waitpid after {expected}: {observed:?}"
+        );
+        assert!(unrelated.child.try_wait().unwrap().is_none());
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

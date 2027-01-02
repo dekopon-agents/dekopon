@@ -9,7 +9,7 @@ async fn same_byte_unmanaged_provider_made_writable_refuses_instead_of_answering
     assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Unchanged));
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o666)).unwrap();
     let (refused, report) =
-        crate::load_candidate(&fixture.path, crate::Mode::Reload(&owner.active())).await;
+        crate::load_candidate(&fixture.path, None, crate::Mode::Reload(&owner.active())).await;
     assert!(refused.is_none());
     assert!(
         report.problems.iter().any(|problem| matches!(

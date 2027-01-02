@@ -179,7 +179,7 @@ impl ScriptRuntime for Runtime {
     }
 
     fn asset_cat_available(&self) -> bool {
-        self.spool.is_granted("asset.cat") && self.spool.has_command_word("asset")
+        self.asker.asset_cat_available()
     }
 
     fn fs_put_available(&self) -> bool {

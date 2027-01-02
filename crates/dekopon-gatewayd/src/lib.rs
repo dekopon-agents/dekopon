@@ -905,9 +905,14 @@ pub enum CheckWarning {
     #[error("model {model} reads {variable} from the environment at boot")]
     ModelCredential { model: String, variable: String },
     #[error(
-        "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
+        "sessions.memory.path is unset. Chat history expires on idle or restart and memory tools are unavailable.{}",
+        if *durable {
+            " On persistent routes, sessions.durable.path can still hold unencrypted subagent conversations and tool results across restarts."
+        } else {
+            ""
+        }
     )]
-    MemoryWithoutJournal,
+    MemoryWithoutJournal { durable: bool },
     #[error(
         "sessions.durable is unset. Token budgets are counted in memory, so a restart resets all token budgets. Set sessions.durable.path to keep the count"
     )]
@@ -1274,7 +1279,9 @@ async fn load_candidate_with_service(
                 && config.journal.is_none()
                 && routes.has_persistent_memory()
             {
-                report.warnings.push(CheckWarning::MemoryWithoutJournal);
+                report.warnings.push(CheckWarning::MemoryWithoutJournal {
+                    durable: config.durable.is_some(),
+                });
             }
             if mode == config::LoadMode::Check {
                 match config::checked(&config.origins, &settings) {

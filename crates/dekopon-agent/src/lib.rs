@@ -128,6 +128,10 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
         self.invoker.questions()
     }
 
+    fn asset_cat_available(&self) -> bool {
+        self.invoker.is_granted("asset.cat") && self.invoker.has_command_word("asset")
+    }
+
     fn fs_put_available(&self) -> bool {
         self.invoker.has_command_word("fs") && self.invoker.is_granted("fs.write")
     }

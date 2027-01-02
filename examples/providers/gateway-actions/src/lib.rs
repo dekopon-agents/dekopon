@@ -11,7 +11,7 @@ struct GatewayActions;
 #[command(
     name = "chat-progress",
     about = "Send a short note to the current chat",
-    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count."
+    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. Long titles are shortened with an ellipsis.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count."
 )]
 struct ProgressArgs {
     /// What you are doing now, in a few words. People in the chat see it while you work.
@@ -230,7 +230,7 @@ mod tests {
             "chat-progress 'plan: Read | Compare | Write'",
             "chat-progress 'plan: 2'",
             "chat-progress 'plan: done'",
-            "under 100 characters",
+            "Keep the whole note under 100 characters. Long titles are shortened with an ellipsis.",
             "Where notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count.",
         ] {
             assert_eq!(stdout.matches(said).count(), 1, "{said}:\n{stdout}");

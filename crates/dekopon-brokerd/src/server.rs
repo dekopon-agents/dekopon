@@ -569,11 +569,25 @@ async fn handle(
             .await
             .map_err(ConnectionError::Write);
     }
-    if matches!(
-        request.request,
-        BrokerRequest::WouldPass { .. } | BrokerRequest::SignAwsPost { .. }
-    ) && !peer.is_reconciliation_owner()
-    {
+    let signing = if let BrokerRequest::SignAwsPost { .. } = &request.request {
+        coordination.map(Coordination::active)
+    } else {
+        None
+    };
+    let mapped = match &signing {
+        Some(active) => active
+            .ready
+            .identities
+            .get(&uid)
+            .map(|peer| (active.ready.broker.as_ref(), peer)),
+        None => Some((broker, peer)),
+    };
+    let Some((broker, peer)) = mapped.filter(|(_, peer)| {
+        !matches!(
+            request.request,
+            BrokerRequest::WouldPass { .. } | BrokerRequest::SignAwsPost { .. }
+        ) || peer.is_reconciliation_owner()
+    }) else {
         dekopon_core::warn_event!(
             event: "broker_question_refused",
             class: "not-the-gateway",
@@ -587,7 +601,7 @@ async fn handle(
             )
             .await
             .map_err(ConnectionError::Write);
-    }
+    };
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
     let mut workspace_lease = None;
@@ -1575,7 +1589,7 @@ mod accept_tests {
 }
 
 #[cfg(test)]
-mod generation_tests {
+pub(crate) mod generation_tests {
     use super::*;
     use crate::{
         Mode,
@@ -1649,11 +1663,11 @@ mod generation_tests {
         response
     }
 
-    async fn held_exchange(
+    pub(crate) async fn held_exchange(
         coordination: &Coordination,
         pinned: &Arc<crate::Candidate>,
         (mut client, server): (UnixStream, UnixStream),
-        request: BrokerRequest,
+        request: RequestEnvelope,
     ) -> BrokerResponse {
         let limits = FrameLimits::default();
         let serve = Box::pin(handle(
@@ -1668,16 +1682,7 @@ mod generation_tests {
             Some(coordination),
         ));
         let transact = async {
-            write_frame(
-                &mut client,
-                &RequestEnvelope {
-                    api_version: ProtocolVersion::V1Alpha3,
-                    request,
-                },
-                limits,
-            )
-            .await
-            .unwrap();
+            write_frame(&mut client, &request, limits).await.unwrap();
             read_frame::<_, ResponseEnvelope>(&mut client, limits)
                 .await
                 .unwrap()
@@ -1977,7 +1982,10 @@ mod generation_tests {
                     &coordination,
                     &pinned,
                     held.next().unwrap(),
-                    BrokerRequest::ObserveGeneration,
+                    RequestEnvelope {
+                        api_version: ProtocolVersion::V1Alpha3,
+                        request: BrokerRequest::ObserveGeneration,
+                    },
                 )
                 .await,
             );

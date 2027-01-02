@@ -372,6 +372,25 @@ struct Row {
     state: Attachment,
 }
 
+impl Row {
+    fn unavailable_media(&self) -> bool {
+        match self.state {
+            Attachment::Resident(_) => false,
+            Attachment::Registered
+            | Attachment::Downloading(_)
+            | Attachment::NotStored(_)
+            | Attachment::Evicted
+            | Attachment::PlatformGone => {
+                self.asset.source.as_ref().map(AssetSourceRef::refill)
+                    == Some(storage::Refill::None)
+                    && self.asset.mime.split_once('/').is_some_and(|(kind, _)| {
+                        kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("audio")
+                    })
+            }
+        }
+    }
+}
+
 enum Attachment {
     Registered,
     Downloading(Downloading),
@@ -602,6 +621,7 @@ impl AssetStore {
                     }
                 }
 
+                let mut unavailable = HashSet::new();
                 let inventory = entries.get_mut(state_key).map_or_else(Vec::new, |entry| {
                     entry.touched = now;
                     let start = match listing {
@@ -610,10 +630,19 @@ impl AssetStore {
                     };
                     entry.assets[start..]
                         .iter()
-                        .map(|row| row.asset.clone())
+                        .map(|row| {
+                            if row.unavailable_media() {
+                                unavailable.insert(row.asset.id);
+                            }
+                            row.asset.clone()
+                        })
                         .collect()
                 });
-                Registered { inventory, arrived }
+                Registered {
+                    inventory,
+                    arrived,
+                    unavailable,
+                }
             })
             .unwrap_or_else(Registered::empty)
     }
@@ -928,6 +957,7 @@ pub(crate) fn arrival_markers(registered: &Registered) -> String {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NoteLine {
+    Unavailable,
     Shown,
     Cat,
     Untyped,
@@ -975,7 +1005,8 @@ impl NoteLine {
     fn is_shown(self) -> bool {
         match self {
             Self::Shown => true,
-            Self::Cat
+            Self::Unavailable
+            | Self::Cat
             | Self::Untyped
             | Self::LargeAudio
             | Self::OverLimit { .. }
@@ -994,6 +1025,7 @@ impl NoteLine {
             ""
         };
         let mut line = match self {
+            Self::Unavailable => return format!("\n  chat-asset:{id} — {name} — unavailable"),
             Self::Shown => format!("\n  chat-asset:{id} — {name} ({mime}, {size}){arrived}"),
             Self::OverLimit { size, limit } => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size} bytes){arrived} — exceeds the {limit}-byte transfer limit. Ask for a smaller upload or an extract."
@@ -1063,11 +1095,18 @@ pub(crate) fn reference_note(
     } else {
         NOTE_FOOTER_AUDIO
     };
+    let line_for = |asset: &AssetRef| {
+        if registered.unavailable.contains(&asset.id) {
+            NoteLine::Unavailable
+        } else {
+            NoteLine::for_asset(asset, native_inputs, reader)
+        }
+    };
     let mut inventory = registered.inventory.iter().collect::<Vec<_>>();
     inventory.sort_unstable_by_key(|asset| std::cmp::Reverse(asset.id));
     let omission = |listed: usize| match (inventory.last(), inventory.get(listed)) {
         (Some(first), Some(last)) => format!(
-            "\n  {} older files, chat-asset:{} to chat-asset:{}, are not listed for space; each number still works.",
+            "\n  {} older files, chat-asset:{} to chat-asset:{}, are not listed for space.",
             inventory.len() - listed,
             first.id,
             last.id
@@ -1082,7 +1121,7 @@ pub(crate) fn reference_note(
     let mut full_shown = false;
     let mut complete = true;
     for asset in &inventory {
-        let kind = NoteLine::for_asset(asset, native_inputs, reader);
+        let kind = line_for(asset);
         let line = kind.render(asset, registered.arrived.contains(&asset.id));
         full_shown |= kind.is_shown();
         if full.len() + line.len() + 1 + if full_shown { footer.len() } else { 0 } > budget {
@@ -1120,7 +1159,7 @@ pub(crate) fn reference_note(
             if !framed && !arrived {
                 break;
             }
-            let kind = NoteLine::for_asset(asset, native_inputs, reader);
+            let kind = line_for(asset);
             let line = kind.render(asset, arrived);
             let next_shown = shown || kind.is_shown();
             let footer_len = if framed && next_shown {
@@ -1301,6 +1340,7 @@ fn kibibytes(size: u64) -> String {
 pub(crate) struct Registered {
     pub inventory: Vec<AssetRef>,
     pub arrived: Vec<u64>,
+    unavailable: HashSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1314,6 +1354,7 @@ impl Registered {
         Self {
             inventory: Vec::new(),
             arrived: Vec::new(),
+            unavailable: HashSet::new(),
         }
     }
 }
@@ -1453,6 +1494,7 @@ impl SessionAssets {
         };
         Self {
             scope: InventoryScope::Selected,
+            turn: self.turn.clone(),
             ..Self::new(
                 Arc::clone(&self.store),
                 self.access.clone(),
@@ -3287,7 +3329,7 @@ pub(crate) mod retention_tests {
         crate::memory::record::GrantDigest::of(&["other-grant".to_owned()])
     }
 
-    fn access(name: &str) -> AssetAccess {
+    pub(super) fn access(name: &str) -> AssetAccess {
         AssetAccess::persistent(
             ConversationKey::private(
                 &"reviewer".parse().unwrap(),
@@ -7076,6 +7118,108 @@ pub(crate) mod retention_tests {
             .unwrap();
         assert_eq!(disabled.get_inventory(&access)[0].id, id);
         assert_eq!(disabled.retention.lock().bytes, 0);
+    }
+
+    fn conversation_note(turn: &SessionAssets, inputs: NativeInputs) -> String {
+        let files = turn
+            .store
+            .assets_for_access(&turn.access, Vec::new(), Instant::now());
+        reference_note(&files, inputs, TextReader::Absent, 1024).text
+    }
+
+    #[tokio::test]
+    async fn an_evicted_plugin_picture_loses_its_command_hint_in_the_next_note() {
+        let mib = 1024 * 1024;
+        let turn = session(store(12 * mib), access("picture"));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(9 * mib, 0);
+        let encoded = STANDARD.encode(png);
+        let (fd, metadata) = received(encoded.as_bytes(), "image/png", AssetEncoding::Base64);
+        let id = turn.register(fd, &metadata, "image.edit", "large").unwrap();
+        assert_eq!(
+            conversation_note(&turn, NativeInputs::ALL),
+            format!(
+                "{NOTE_HEADER}\n  chat-asset:{id} — image.edit output (image/png, 9.0 MB) — too large to look at (over 8.0 MB); a command can take it as chat-asset:{id}]"
+            )
+        );
+        let input = turn.resolve_input(id).await.unwrap();
+        assert_eq!(input.blob.len(), 12 * mib);
+        drop(input);
+
+        let (fd, metadata) = received(b"new", "text/plain", AssetEncoding::Identity);
+        let next = turn.register(fd, &metadata, "text.edit", "small").unwrap();
+        let line = format!("chat-asset:{next} — text.edit output (text/plain, 3 B)");
+        assert_eq!(
+            conversation_note(&turn, NativeInputs::ALL),
+            format!(
+                "{NOTE_HEADER}\n  chat-asset:{id} — image.edit output — unavailable\n  {line}{NOTE_FOOTER}]"
+            )
+        );
+        assert!(matches!(
+            turn.resolve_input(id).await,
+            Err(ChatAssetRefusal::Evicted)
+        ));
+        assert_eq!(turn.list(TextReader::Absent).collect::<Vec<_>>(), [line]);
+    }
+
+    #[tokio::test]
+    async fn unstored_plugin_audio_leaves_fetch_advice_to_readable_files() {
+        let store = store(8);
+        let access = access("clip");
+        let ogg = [AudioFormat::Ogg].into_iter().collect();
+        let inputs = NativeInputs {
+            audio: ogg,
+            ..NativeInputs::ALL
+        };
+        let fetcher = Arc::new(Fetcher::default());
+        let turn = SessionAssets::new(
+            Arc::clone(&store),
+            access.clone(),
+            Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
+            Handle::current(),
+            inputs,
+        );
+        let (fd, metadata) = received(VOICE, "audio/ogg", AssetEncoding::Identity);
+        let clip = turn.register(fd, &metadata, "audio.edit", "clip").unwrap();
+        let missing = format!("\n  chat-asset:{clip} — audio.edit output — unavailable");
+        for model in [
+            inputs,
+            NativeInputs {
+                listener: ogg,
+                ..NativeInputs::ALL
+            },
+            NativeInputs::ALL,
+        ] {
+            assert_eq!(
+                conversation_note(&turn, model),
+                format!("{NOTE_HEADER}{missing}]")
+            );
+        }
+
+        let upload = register(&store, &access);
+        drop(store.admit(&access, upload, b"aaa").unwrap());
+        let (fd, metadata) = received(b"\x89PNG\r\n\x1a\n", "image/png", AssetEncoding::Identity);
+        let image = turn.register(fd, &metadata, "image.edit", "small").unwrap();
+        assert_eq!(
+            store.pin(&access, upload, Recency::Keep),
+            Err(BlobError::Reclaimed)
+        );
+        assert_eq!(
+            conversation_note(&turn, inputs),
+            format!(
+                "{NOTE_HEADER}{missing}\n  chat-asset:{upload} — input.png (image/png, 3 B)\n  chat-asset:{image} — image.edit output (image/png, 8 B){NOTE_FOOTER_AUDIO}]"
+            )
+        );
+        assert_eq!(
+            turn.resolve_input(upload)
+                .await
+                .unwrap()
+                .blob
+                .read()
+                .unwrap(),
+            b"aaa"
+        );
+        assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
