@@ -1,4 +1,5 @@
 use super::*;
+use opentelemetry_sdk::trace::SpanData;
 
 #[test]
 fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
@@ -208,18 +209,7 @@ pub(super) fn dispatched_runtime(dispatch: &tracing::Dispatch) -> tokio::runtime
 
 #[test]
 fn a_queued_message_links_the_message_that_held_it() {
-    use opentelemetry::trace::TracerProvider as _;
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::prelude::*;
-
-    let (provider, exported) = exporting_provider();
-    let dispatch = tracing::Dispatch::new(
-        tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("queued-link-test"))),
-    );
-    let runtime = dispatched_runtime(&dispatch);
-    let _subscriber = tracing::dispatcher::set_default(&dispatch);
-    runtime.block_on(async {
+    let spans = traced(async {
         let directory = temporary();
         let (broker, _observed) = stub_broker(
             directory.path(),
@@ -241,91 +231,81 @@ fn a_queued_message_links_the_message_that_held_it() {
         );
         let owner = Arc::clone(&runner.thread_owner);
         let driver = Arc::new(RecordingDriver::default());
-        let running = tokio::spawn(
-            run_session(
-                Arc::clone(&runner),
-                route(model_config()),
-                message("first"),
-                Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            )
-            .with_current_subscriber(),
-        );
+        let running = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            received("first", message("first")),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
         model.wait_until_entered().await;
         run_session(
             runner,
             route(model_config()),
-            received(message_from("drn:tel:number::999", "second")),
+            received("second", message_from("drn:tel:number::999", "second")),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
         model.release();
         running.await.expect("both turns finish");
         owner.drain().await;
-        provider.force_flush().unwrap();
-
-        let mut messages = exported
-            .0
-            .lock()
-            .iter()
-            .filter(|span| span.name == "gateway.message")
-            .cloned()
-            .collect::<Vec<_>>();
-        messages.sort_by_key(|span| span.start_time);
-        for span in &messages {
-            summary(span);
-        }
-        let receipt = exported
-            .0
-            .lock()
-            .iter()
-            .find(|span| span.name == "transport.receive")
-            .cloned()
-            .unwrap();
-        assert_eq!(
-            messages[2].span_context.trace_id(),
-            receipt.span_context.trace_id()
-        );
-        assert_eq!(
-            field(summary(&messages[2]), "summary.answered"),
-            Some(&"first turn".into())
-        );
-        let disposition = receipt
-            .events
-            .iter()
-            .find(|event| event.name == "gateway.input.disposition")
-            .unwrap();
-        assert!(field(disposition, "answered_by.trace_id").is_none());
-        let messages = messages
-            .iter()
-            .map(|span| {
-                let outcome = span
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.key.as_str() == "outcome")
-                    .map(|attribute| attribute.value.to_string());
-                (span.span_context.clone(), outcome, span.links.links.clone())
-            })
-            .collect::<Vec<_>>();
-        let [
-            (held, _, _),
-            (queued, Some(queued_outcome), _),
-            (followed, _, links),
-        ] = messages.as_slice()
-        else {
-            panic!("three gateway.message spans: {messages:?}");
-        };
-        assert_eq!(queued_outcome, "queued");
-        assert_ne!(queued.trace_id(), held.trace_id());
-        assert_ne!(followed.trace_id(), held.trace_id());
-        assert!(
-            links
-                .iter()
-                .any(|link| link.span_context.span_id() == held.span_id()
-                    && link.span_context.trace_id() == held.trace_id()),
-            "the dequeued message links the turn it waited behind: {links:?}"
-        );
-        provider.shutdown().unwrap();
     });
+    let [held, _, followed, receipt] = queued_messages(&spans);
+    assert_eq!(
+        field(summary(followed), "summary.answered"),
+        Some(&"first turn".into())
+    );
+    let disposition = receipt
+        .events
+        .iter()
+        .find(|event| event.name == "gateway.input.disposition")
+        .unwrap();
+    assert!(field(disposition, "answered_by.trace_id").is_none());
+    assert_links(followed, &[("predecessor", held), ("input", receipt)]);
+}
+
+#[test]
+fn a_message_waiting_for_capacity_links_its_own_wait() {
+    let spans = traced(waiting_line::two_threads_one_place());
+    let [_, waiting, execution, receipt] = queued_messages(&spans);
+    assert!(waiting.events.iter().any(|event| {
+        event.name == "gateway.place.wait" && field(event, "outcome") == Some(&"started".into())
+    }));
+    assert_links(execution, &[("capacity_wait", waiting), ("input", receipt)]);
+}
+
+fn queued_messages(spans: &[SpanData]) -> [&SpanData; 4] {
+    let messages: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "gateway.message")
+        .collect();
+    assert_eq!(messages.len(), 3);
+    let message = |parent: &SpanData, outcome| {
+        let span = messages
+            .iter()
+            .copied()
+            .find(|span| {
+                span.parent_span_id == parent.span_context.span_id()
+                    && span.span_context.trace_id() == parent.span_context.trace_id()
+                    && attribute(span, "outcome").as_deref() == Some(outcome)
+            })
+            .expect("message under its receipt");
+        summary(span);
+        span
+    };
+    let first = receipt_span(spans, "first");
+    let second = receipt_span(spans, "second");
+    for span in [first, second] {
+        assert_eq!(span.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+    }
+    assert_ne!(
+        first.span_context.trace_id(),
+        second.span_context.trace_id()
+    );
+    let held = message(first, "answered");
+    let queued = message(second, "queued");
+    assert_links(held, &[("input", first)]);
+    assert_links(queued, &[("input", second)]);
+    [held, queued, message(second, "answered"), second]
 }
 
 #[tokio::test]
@@ -656,7 +636,6 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
 #[tokio::test]
 async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixed_dispositions() {
     use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_sdk::trace::SpanData;
     use tracing_subscriber::prelude::*;
 
     let (provider, exported) = exporting_provider();
@@ -1031,11 +1010,6 @@ fn slack_summaries_keep_the_first_post_and_distinguish_unknown_usage_from_zero()
     }
 }
 
-fn received(mut incoming: InboundMessage) -> InboundMessage {
-    incoming.receive_span = tracing::info_span!(parent: None,"transport.receive");
-    incoming
-}
-
 #[test]
 fn a_steered_receipt_names_the_turn_that_took_it() {
     let spans = traced(async {
@@ -1047,12 +1021,11 @@ fn a_steered_receipt_names_the_turn_that_took_it() {
         let running = tokio::spawn(run_session(
             Arc::clone(&runner),
             route(model_config()),
-            received(message("first")),
+            received("first", message("first")),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         ));
         models.wait_until_entered().await;
-        let mut follow = received(message("second"));
-        follow.message_id = MessageId::Native("second".into());
+        let follow = received("second", message("second"));
         run_session(runner, route(model_config()), follow, driver).await;
         running.await.unwrap();
     });

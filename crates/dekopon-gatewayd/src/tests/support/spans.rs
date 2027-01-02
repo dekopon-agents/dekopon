@@ -1,4 +1,5 @@
 use crate::tests::*;
+use opentelemetry_sdk::trace::SpanData;
 
 pub(crate) fn capture_spans() -> (
     dekopon_test_support::CaptureLayer,
@@ -45,6 +46,13 @@ pub(crate) async fn run_settled(
     owner.drain().await;
 }
 
+pub(crate) fn received(id: &str, mut incoming: InboundMessage) -> InboundMessage {
+    incoming.message_id = MessageId::Native(id.into());
+    incoming.receive_span = crate::transport::receive_span(incoming.transport_kind);
+    incoming.receive_span.record("message.id", id);
+    incoming
+}
+
 pub(crate) fn traced(
     scenario: impl Future<Output = ()>,
 ) -> Vec<opentelemetry_sdk::trace::SpanData> {
@@ -76,6 +84,28 @@ pub(crate) fn attribute(span: &opentelemetry_sdk::trace::SpanData, name: &str) -
         .iter()
         .find(|attribute| attribute.key.as_str() == name)
         .map(|attribute| attribute.value.to_string())
+}
+
+pub(crate) fn receipt_span<'a>(spans: &'a [SpanData], id: &str) -> &'a SpanData {
+    spans
+        .iter()
+        .find(|span| {
+            span.name == "transport.receive" && attribute(span, "message.id").as_deref() == Some(id)
+        })
+        .expect("receipt exported")
+}
+
+pub(crate) fn assert_links(span: &SpanData, expected: &[(&'static str, &SpanData)]) {
+    assert_eq!(span.links.len(), expected.len());
+    for &(role, target) in expected {
+        let link = span
+            .links
+            .iter()
+            .find(|link| link.attributes == [opentelemetry::KeyValue::new("link.role", role)])
+            .unwrap_or_else(|| panic!("missing {role} link: {:?}", span.links));
+        assert_eq!(link.span_context.trace_id(), target.span_context.trace_id());
+        assert_eq!(link.span_context.span_id(), target.span_context.span_id());
+    }
 }
 
 pub(crate) struct Messages(Vec<opentelemetry_sdk::trace::SpanData>);

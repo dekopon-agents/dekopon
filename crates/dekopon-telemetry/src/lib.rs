@@ -96,10 +96,32 @@ pub fn event_with_arrays(
 }
 
 pub fn link_span(execution: &tracing::Span, receipt: &tracing::Span) {
-    let context = receipt.context();
+    link_message(execution, &receipt.context(), "input");
+}
+
+#[derive(Clone, Copy)]
+pub enum QueueLink {
+    Predecessor(TraceContextParts),
+    CapacityWait(TraceContextParts),
+}
+
+impl QueueLink {
+    pub fn attach(self, execution: &tracing::Span) {
+        let (parts, role) = match self {
+            Self::Predecessor(parts) => (parts, "predecessor"),
+            Self::CapacityWait(parts) => (parts, "capacity_wait"),
+        };
+        link_message(execution, &remote_context(parts), role);
+    }
+}
+
+fn link_message(execution: &tracing::Span, context: &Context, role: &'static str) {
     let span = context.span();
     if span.span_context().is_valid() {
-        execution.add_link(span.span_context().clone());
+        execution.add_link_with_attributes(
+            span.span_context().clone(),
+            vec![opentelemetry::KeyValue::new("link.role", role)],
+        );
     }
 }
 
@@ -244,12 +266,14 @@ mod aggregation_tests {
         assert_eq!(receipts.len(), 3);
         assert_eq!(execution.links.links.len(), 3);
         for receipt in &receipts {
-            assert!(
-                execution
-                    .links
-                    .links
-                    .iter()
-                    .any(|link| link.span_context == receipt.span_context)
+            let link = execution
+                .links
+                .iter()
+                .find(|link| link.span_context == receipt.span_context)
+                .expect("receipt linked");
+            assert_eq!(
+                link.attributes,
+                [opentelemetry::KeyValue::new("link.role", "input")]
             );
         }
         let lead = receipts
