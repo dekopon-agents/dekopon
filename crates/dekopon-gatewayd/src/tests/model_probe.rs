@@ -281,6 +281,56 @@ async fn model_ca_only_changes_reprobe_otherwise_unchanged_models() {
 }
 
 #[tokio::test]
+async fn a_reload_that_requires_restart_skips_model_probes_until_repaired() {
+    let vendor = spawn_fake_vendor();
+    let environment = crate::probe::Vendor {
+        openrouter_endpoint: Some(vendor.endpoint.clone()),
+        environment: probe_environment,
+    };
+    let root = catalog_root();
+    let mut baseline = document(root.path());
+    baseline["shutdownGraceMs"] = json!(10_000);
+    let path = write_config(root.path(), &baseline);
+    let active = config::load(&path, crate::current_uid()).await.unwrap();
+    let active_routes = active_routes(&active);
+    let sources = gateway_sources(&active).await;
+    let reload = || {
+        crate::load_candidate_against(
+            &path,
+            None,
+            config::LoadMode::Boot,
+            Some((&crate::ProbeScope::Every, &environment)),
+            Some((&active, &sources, &active_routes)),
+        )
+    };
+
+    let mut edited = baseline.clone();
+    edited["shutdownGraceMs"] = json!(20_000);
+    edited["models"]["router"] = openrouter_model("vendor/accepted", 5_000);
+    edited["models"]["router"]["mount"] = json!(false);
+    write_config(root.path(), &edited);
+    for _ in 0..2 {
+        let (candidate, report) = reload().await;
+        assert!(candidate.is_none());
+        assert!(
+            matches!(report.problems.as_slice(),
+                [crate::GatewaydError::Config(ConfigError::RestartRequired { categories })]
+                    if categories == &["shutdownGraceMs"]
+            ),
+            "{report:?}"
+        );
+    }
+    assert_eq!(vendor.asked.lock().len(), 0);
+
+    edited["shutdownGraceMs"] = baseline["shutdownGraceMs"].clone();
+    write_config(root.path(), &edited);
+    let (candidate, report) = reload().await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(candidate.is_some());
+    assert_eq!(vendor.asked.lock().as_slice(), ["vendor/accepted"]);
+}
+
+#[tokio::test]
 async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_repair_does() {
     let vendor = spawn_fake_vendor();
     let environment = crate::probe::Vendor {
